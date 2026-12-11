@@ -486,11 +486,19 @@ while true; do
             echo $((UPDATE_ID + 1)) > $OFFSET_FILE
             
             CHAT_ID=$(echo "$UPDATE" | jq -r '.message.chat.id // .callback_query.message.chat.id')
-            TEXT=$(echo "$UPDATE" | jq -r '.message.text // .callback_query.data')
 
-            # [UI 状态机] 提前提取交互回调 ID，确保后续 UI 重绘正常流转
+            # [安全漏洞 #106 修复] 严格区分消息文本与按钮回调源，并提前提取交互回调 ID
+            MSG_TEXT=$(echo "$UPDATE" | jq -r '.message.text // empty')
+            CB_DATA=$(echo "$UPDATE" | jq -r '.callback_query.data // empty')
             CB_ID=$(echo "$UPDATE" | jq -r '.callback_query.id // empty')
             MSG_ID=$(echo "$UPDATE" | jq -r '.callback_query.message.message_id // empty')
+
+            # 优先级：按钮回调 > 纯文本
+            if [ -n "$CB_DATA" ]; then
+                TEXT="$CB_DATA"
+            else
+                TEXT="$MSG_TEXT"
+            fi
 
             # [访问控制] 私有中枢只响应所有者，其余会话的消息与按钮回调一律静默丢弃
             if [ "$IS_OFFICIAL_GATEWAY" != "true" ]; then
@@ -849,12 +857,16 @@ except ValueError:
                     ;;
 
                 "all_ota_confirm")
+                    # [安全漏洞 #106 修复] 拦截未授权纯文本消息（全舰队 Agent OTA 按各节点 enable_ota 控制，不绑 ENABLE_MASTER_OTA）
+                    if [ -z "$CB_ID" ]; then send_msg "$CHAT_ID" "⛔ 安全拦截：非法特权执行环境。"; continue; fi
                     CONFIRM_BTNS="[[{\"text\":\"🚨 我已了解风险，下发核按钮指令！\",\"callback_data\":\"all_ota_execute\"}], [{\"text\":\"取消操作\",\"callback_data\":\"/start\"}]]"
                     WARNING_MSG="☢️ **【最高指令：全舰队 OTA 升级】**\n\n此操作将向您名下**所有开启 OTA 权限的节点**下发重组指令，强制从云端拉取最新代码并进行热重载。\n\n⚠️ **核按钮风险提示**：\n1. 升级过程中守护进程会短暂重启，节点可能出现临时离线。\n2. 若遇 GitHub 源屏蔽或网络极度恶劣，少数节点可能需要手动干预。\n\n**是否确定挂载并执行 OTA 指令？**"
                     send_ui "$CHAT_ID" "$WARNING_MSG" "$CONFIRM_BTNS"
                     ;;
 
                 "all_ota_execute")
+                    # [安全漏洞 #106 修复] 拦截未授权纯文本消息（全舰队 Agent OTA 按节点 enable_ota='true' 过滤）
+                    if [ -z "$CB_ID" ]; then send_msg "$CHAT_ID" "⛔ 安全拦截：非法特权执行环境。"; continue; fi
                     prepare_ota_package
 
 	                    NODE_DATA=$(db_exec "SELECT node_name, agent_ip, agent_port, IFNULL(cert_fp, '') FROM nodes WHERE chat_id='$CHAT_ID' AND enable_ota='true';")
@@ -906,6 +918,11 @@ except ValueError:
                     ;;
 
                 "master_ota_confirm")
+                    # [安全漏洞 #106 修复] 拦截纯文本触发与未授权中枢自升级
+                    if [ -z "$CB_ID" ] || [ "${ENABLE_MASTER_OTA:-false}" != "true" ]; then
+                        send_msg "$CHAT_ID" "⛔ 安全拦截：非法特权执行环境或权限未开。"
+                        continue
+                    fi
                     CONFIRM_BTNS="[[{\"text\":\"🚨 确认重构司令部\",\"callback_data\":\"master_ota_execute\"}], [{\"text\":\"取消操作\",\"callback_data\":\"/start\"}]]"
                     WARNING_MSG="☢️ **【最高指令：中枢金蝉脱壳】**\n\n此操作将拉取最新源码并强行覆盖司令部核心进程。\n\n⚠️ **风险提示**：\n升级期间司令部将短暂失联（约3-5秒）。完成后会自动发送捷报。\n\n**是否确定执行司令部自我升级？**"
                     if [ -n "$MSG_ID" ]; then
@@ -916,6 +933,11 @@ except ValueError:
                     ;;
 
                 "master_ota_execute")
+                    # [安全漏洞 #106 修复] 拦截纯文本触发与未授权中枢自升级
+                    if [ -z "$CB_ID" ] || [ "${ENABLE_MASTER_OTA:-false}" != "true" ]; then
+                        send_msg "$CHAT_ID" "⛔ 安全拦截：非法特权执行环境或权限未开。"
+                        continue
+                    fi
                     if [ -n "$MSG_ID" ]; then
                         edit_msg "$CHAT_ID" "$MSG_ID" "⏳ 正在下载重构图纸，司令部即将进入静默重启..."
                     else
@@ -1188,14 +1210,16 @@ BTN_DANGER="[{\"text\":\"🗑️ 从中枢销毁该档案\",\"callback_data\":\"
                     IFS=':' read -r CMD MOD_NAME TARGET_NODE TARGET_STATE <<< "$TEXT"
                     CHAT_ID=$(echo "$CHAT_ID" | tr -cd '0-9-')
                     
-                    # [安全防御] MOD_NAME 白名单验证
-                    if [[ "$MOD_NAME" != "google" && "$MOD_NAME" != "trust" ]]; then
-                        send_msg "$CHAT_ID" "⛔ 无效的模块名称。"
+                    # [安全漏洞 #105 修复] 强制白名单校验防 SQL 注入（含 TARGET_NODE 字符集与严格 true|false）
+                    if [[ ! "$MOD_NAME" =~ ^(google|trust)$ ]] || [[ ! "$TARGET_STATE" =~ ^(true|false)$ ]] || [[ ! "$TARGET_NODE" =~ ^[a-zA-Z0-9_.-]+$ ]]; then
+                        send_msg "$CHAT_ID" "⛔ 安全拦截：控制参数不合法！"
                         continue
                     fi
 
-                    # [安全防御] TARGET_STATE 严格过滤
-                    TARGET_STATE=$(echo "$TARGET_STATE" | tr -dc 'a-zA-Z0-9')
+                    VALID_OWNER=$(db_exec "SELECT 1 FROM nodes WHERE chat_id='$CHAT_ID' AND node_name='$TARGET_NODE' LIMIT 1;")
+                    if [ "$VALID_OWNER" != "1" ]; then
+                        continue
+                    fi
                     
 	                    AGENT_INFO=$(db_exec "SELECT agent_ip, agent_port, IFNULL(cert_fp, '') FROM nodes WHERE chat_id='$CHAT_ID' AND node_name='$TARGET_NODE' LIMIT 1;")
 	                    AGENT_IP=$(echo "$AGENT_INFO" | cut -d'|' -f1)
@@ -1232,7 +1256,7 @@ BTN_DANGER="[{\"text\":\"🗑️ 从中枢销毁该档案\",\"callback_data\":\"
                             else
                                 BTN_CONFIG="[{\"text\":\"✏️ 更改终端展示代号\",\"callback_data\":\"rename:$TARGET_NODE\"}]"
                             fi
-                            BTN_DANGER="[{\"text\":\"🗑️ 从中枢销毁该档案\",\"callback_data\":\"del:$TARGET_NODE\"}, {\"text\":\"⬅️ 返回战区列表\",\"callback_data\":\"list_nodes\"}]"
+                            BTN_DANGER="[{\"text\":\"🗑️ 从中枢销毁该档案\",\"callback_data\":\"del_confirm:$TARGET_NODE\"}, {\"text\":\"⬅️ 返回战区列表\",\"callback_data\":\"list_nodes\"}]"
 
                             BTNS="[$BTN_ACTION, $BTN_TOGGLE, $(ipmode_button_row "$TARGET_NODE"), $BTN_CONFIG, $BTN_DANGER]"
                             TARGET_ALIAS=$(db_exec "SELECT IFNULL(node_alias, node_name) FROM nodes WHERE chat_id='$CHAT_ID' AND node_name='$TARGET_NODE' LIMIT 1;")
