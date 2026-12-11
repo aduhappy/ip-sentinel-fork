@@ -1,5 +1,19 @@
 # Changelog
 
+## [v4.3.6-hardened.1] - 2026-12-11
+
+> **版本号说明**：已完成上游至 Master v4.3.5 / Agent v4.3.6 全部有价值变更的按需改造同步，基线跃迁至 `4.3.6-hardened.1`（`sort -V` 满足 `4.3.2-hardened.7 < 4.3.6-hardened.1`）。保留全部两轮安全加固防线且兼容新旧 Master/Agent 混跑。
+
+### ✨ 地区数据同步（批次 1）
+- **新增与完善地区支持** — 同步上游地区数据：补全夏威夷州中文注释（`data/map.json`）、新增南非约翰内斯堡（#120，`data/regions/ZA/Default/Johannesburg.json` 与 `data/keywords/kw_ZA.txt`）及美国田纳西州纳什维尔（#113，`data/regions/US/TN/Nashville.json`）。
+
+### 🔒 安全补缺与日报统计双栈改造（批次 2）
+- **Master 回调与白名单安全补缺**（摘取改造上游 #105 / #106）— `master/tg_master.sh` 显式分离 `MSG_TEXT`/`CB_DATA` 回调源；拆分 OTA 权限校验（`all_ota_confirm`/`all_ota_execute` 校验 `CB_ID` 并按各节点 `enable_ota='true'` 过滤，不绑 `ENABLE_MASTER_OTA`；`master_ota_confirm`/`master_ota_execute` 同时校验 `CB_ID` 与 `ENABLE_MASTER_OTA=true`）；`toggle:*` 强化 `MOD_NAME`/`TARGET_STATE`/`TARGET_NODE` 白名单与归属权校验，并修复切换后销毁按钮残留错误回调 `del:` → `del_confirm:`。
+- **PR #116 双栈改造版日报统计与 9/9 安装自检墙** — 移植并改造 `core/extract_report_stats.sh` 与 `core/tg_report.sh`：兼容 fork 单/双栈日志标签 `^(Google|Trust)[46]?$` 与含空格标签（`[Trust  ]`/`[Trust4 ]`/`[Trust6 ]`），以 `[SCORE]` 结束轮次作成功率分母并排除非 `[SCORE]` 行 emoji 误计数，支持 `4`/`6` 分族统计并保留 `.master_polled` 26h 去重与 IPv6 精准匹配；校准 `core/agent_daemon.sh` `/report_data` 以 `[SCORE]` 为 `total`/`ended` 分母并补充 `started`/`abort` 字段；两条安装路径自检墙扩展至 **9/9** 模块（非空 + `bash -n`），`install/build_agent.sh` 与 `install/build_master.sh` 加载子模块新增 `bash -n` 校验；新增 `tests/test_report_stats.sh` 回归测试。
+
+### 🎨 Master UI 沉底重绘与气泡清理（批次 3）
+- **UI 沉底重绘与 `/start` 气泡清理**（按 fork 安全架构重写上游 #104 与气泡追踪）— `master/tg_master.sh` 引入 `render_ui`/`render_msg`/`clear_ui_message`/`delete_user_cmd_bubble` 并移除旧 `edit_ui`/`edit_msg`：所有 Telegram JSON 载荷统一经 `jq -cn` 安全构造（规避双引号 JSON 注入与 `#E6` `%`/`&` 截断）；面板追踪文件按清洗后的 `CHAT_ID` 隔离为 `${MASTER_DIR}/.last_ui_id_${CHAT_ID}` 杜绝多会话串话；删除旧面板超 48 小时限制时自动降级剥离内联按钮；`/start`/`/menu` 文本指令气泡清理严格位于 `OWNER_CHAT_ID` 所有者锁定之后且与换 Bot 凭证删明文 Token 逻辑零冲突；节点登记数文案统一为「已登记」并保留全部 fork 独有路由与安全防线；新增 `tests/test_master_ui_helpers.sh` 回归测试。
+
 ## [v4.3.2-hardened.7] - 2026-10-01
 
 ### 🐛 Bug Fixes

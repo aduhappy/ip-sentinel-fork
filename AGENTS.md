@@ -5,9 +5,9 @@
 > 协议：AGPL-3.0
 
 ## 📍 TL;DR
-- **当前版本**：`4.3.2-hardened.7`（Master / Agent 同号，见 `version.txt`）
-- **当前阶段**：第二轮安全复审修复完成并已并入 main（2026-09-29 ~ 10-01，详见 §2.2）
-- **下一步**：真机验证一次完整升级链路（先升 Master → 全舰队 OTA → 换 Bot 凭证），按需同步上游
+- **当前版本**：`4.3.6-hardened.1`（Master / Agent 同号，见 `version.txt`）
+- **当前阶段**：已完成上游至 Master v4.3.5 / Agent v4.3.6 的三批改造同步（地区数据、安全补缺 + PR #116 双栈日报统计与 9/9 自检墙、Master UI 沉底重绘与气泡清理），并发版至 `4.3.6-hardened.1`
+- **下一步**：真机验证新版本完整升级链路（先升 Master → 全舰队 OTA → 菜单沉底重绘与日报汇总实测）
 - **使用者**：仅仓库所有者本人使用私有中枢模式；测试通过即可直接合并 main
 - **阻塞**：无
 
@@ -52,7 +52,7 @@
 
 ### 2.3 关键机制速查（改代码前必读）
 
-- **版本号**：`<上游基线>-hardened.<n>`，基线为分叉时上游 4.3.2；`sort -V` 下 `4.3.2 < 4.3.2-hardened.1 < 4.3.3`。Master 首页/战报以 `!=` 判断新版本，发版须同步修改 `version.txt` 与 5 个安装入口的兜底版本（`install.sh`、`master/install_master.sh`、`install/master_setup.sh`、`install/env_setup.sh`、`core/install.sh`）。
+- **版本号**：`<上游基线>-hardened.<n>`，当前基线已跃迁至 `4.3.6-hardened.1`（`sort -V` 下 `4.3.2-hardened.7 < 4.3.6-hardened.1`）。Master 首页/战报以 `!=` 判断新版本，发版须同步修改 `version.txt` 与 5 个安装入口的兜底版本（`install.sh`、`master/install_master.sh`、`install/master_setup.sh`、`install/env_setup.sh`、`core/install.sh`）。
 - **签名 v2**：`HMAC(key, "v2:<路径>?<按 & 拆分、去空、字节序排序后的业务参数>:<t>")`。Master `canonical_query` 与 Agent `biz_params` 必须同算法。Agent 仅对**无业务参数**的请求接受 v1（`<路径>:<t>`）。Master 仅在 `401 Unauthorized` 时降级：v2+主密钥 → v2+CHAT_ID → v1+主密钥 → v1+CHAT_ID。
 - **Agent 验签密钥优先级**：`HMAC_SECRET` > `PAIR_KEY` > `CHAT_ID`（仅无 PAIR_KEY 的旧节点）。`/setkey`、`/cert_fp` 额外接受 `PAIR_KEY`（支持 Master 重装后重新配对）；`/setkey` 在 `AUTH_TOKEN == CHAT_ID` 时额外接受 CHAT_ID（旧节点引导）。
 - **注册暗号**：`#REGISTER#|地区|节点|IP|端口|别名|OTA|版本|PAIR_KEY|证书指纹`。第 9、10 字段仅私有模式且已有 PAIR_KEY 时追加；官方公共网关模式保持 8 字段。生成点共 4 处：`core/install.sh`（首装/升级、重发选项 3）、`install/ui_menu.sh`（同上）。
@@ -60,16 +60,16 @@
 - **所有者锁定**：`master.conf` 的 `OWNER_CHAT_ID`；来源依次为安装时填写 → 升级时库中唯一节点会话 → 空库首个会话；多会话时拒绝一切请求。轮询批次跑在管道子 shell 中，跨批次状态必须落盘到 `master.conf`。
 - **Master 启动时 `$CHAT_ID` 为空**（`master.conf` 不含 CHAT_ID），启动阶段需要会话 ID 时必须从数据库按节点取。
 - **webhook.py 的 `do_GET`**：函数内任何 `import X` 都会让 X 成为整个函数的局部名。不要在其中写 `import urllib.xxx`（会遮蔽顶层 `urllib`，所有请求报错）；用到 `re` 的分支须自行 `import re`。
-- **升级保留文件**：`core/` 整体替换前迁移 `cert.pem`、`key.pem`、`.probe_hash`、`ip_probe.sh`（两条安装路径各一处）。
+- **升级保留文件与 9/9 安装自检墙**：`core/` 整体替换前迁移 `cert.pem`、`key.pem`、`.probe_hash`、`ip_probe.sh`（两条安装路径各一处）；`core/install.sh` 与 `install/sys_daemon.sh` 均对全部 **9/9** 运行/卸载核心模块（含 `extract_report_stats.sh`）执行非空 + `bash -n` 自检，`install/build_agent.sh` 与 `install/build_master.sh` 装载子模块时亦做 `bash -n` 校验。
 - **养护地址族**：`config.conf` 的 `MAINT_FAMILY`（空 / `4` / `6` / `dual`）与 `PUBLIC_IP4`、`BIND_IP4`、`PUBLIC_IP6`、`BIND_IP6`，由 `/trigger_ipmode` 写入；**不改动**原单栈的 `PUBLIC_IP` / `BIND_IP` / `IP_PREF`（`tg_report.sh`、`mod_quality.sh` 仍使用它们）。`mod_google.sh` / `mod_trust.sh` 读取配置后就地覆盖这三个变量，dual 时各自用 `core/.family_google`、`core/.family_trust` 轮流。日志模块名 `Google4/6`、`Trust4/6`。
-- **汇总简报**：Agent `/report_data` 只读配置与近 24 小时日志（不发外部请求），并写 `core/.master_polled`；`tg_report.sh` 无 `--manual` 时若该文件 26 小时内更新过则跳过推送（`/trigger_report` 传 `--manual`）。节点定时战报为 UTC 16:10，司令部汇总为 UTC 16:00（`MASTER_DIR/.daily_summary` 记当日已发）。汇总消息按 UTF-16 码元计长分段（上限 3800）。
-- **司令部发送含 `%`、`&` 的文本**用 `send_json_text`（JSON），`send_msg` 是表单编码，`%0A` 才是换行，`&` 会截断。
+- **汇总简报与 `/report_data` 统计语义**：Agent `/report_data` 只读配置与近 24 小时日志（不发外部请求），并写 `core/.master_polled`；各模块统计中 `started` 记 `[START]` 启动轮次、`ended` 与 `total` 均按 `[SCORE]` 结束轮次计数（兼容旧 Master 以 `total` 为 `ok / total` 胜率分母且永不超 100%）、`abort` 记 `[SCORE]` 中的 `🚨` 熔断，所有结果 emoji 仅在 `[SCORE]` 行统计。`core/extract_report_stats.sh` 兼容单/双栈标签 `^(Google|Trust)[46]?$` 与分族参数 `4|6`。`tg_report.sh` 无 `--manual` 时若 `.master_polled` 26 小时内更新过则跳过推送（`/trigger_report` 传 `--manual`）。节点定时战报为 UTC 16:10，司令部汇总为 UTC 16:00（`MASTER_DIR/.daily_summary` 记当日已发）。汇总消息按 UTF-16 码元计长分段（上限 3800）。
+- **司令部 UI 沉底重绘与面板追踪**：`master/tg_master.sh` 统一由 `render_ui`/`render_msg`/`send_ui`/`send_json_text` 经 `jq -cn` 构造 JSON 载荷（禁止双引号拼接 JSON，规避 `#E6` `%`/`&` 截断）；面板 message_id 追踪按清洗后的 `CHAT_ID` 隔离存放于 `${MASTER_DIR}/.last_ui_id_${CHAT_ID}`（绝不使用共享 `.last_ui_id`）；删旧面板触发 48 小时限制时自动降级清空 `inline_keyboard`；`/start`/`/menu` 文本指令气泡清理由 `delete_user_cmd_bubble` 在 `OWNER_CHAT_ID` 所有者锁定之后执行，且换 Bot 凭证读取明文 Token 删除后立即清空 `USER_MSG_ID` 防止冲突。`send_msg` 仍为表单编码（`%0A` 换行），动态或含 `%`/`&` 文本统一走 `send_json_text`/`render_msg`。
 - **OTA 必须逃出守护服务 cgroup**：安装程序会 `systemctl kill` 守护服务，同 cgroup 的升级进程会被连带杀掉。Agent 用 `systemd-run` 拉起升级脚本；`core/install.sh` 在 `SILENT_OTA` 下检测 `/proc/self/cgroup`，仍在守护服务内则复制自身经 `systemd-run` 转移（`OTA_ESCAPED=1` 防重入）。**不要**把 OTA 启动方式改回普通子进程。
 - **"OTA 受理成功"≠ 升级完成**：只表示节点接受了指令；以节点发回的「引擎热更新完成」为准。
 
 ### 2.4 测试方式
 
-仓库内暂无测试目录。第二轮所有改动均在本地沙箱验证：从 `core/agent_daemon.sh` 抽取 `webhook.py`（`/opt/ip_sentinel` 下放临时证书与配置）真实运行，从 `master/tg_master.sh` 抽取 `canonical_query` / `generate_signed_url` / `call_agent` 等函数与代码块对其发请求；Telegram 接口用本地假服务替代（仅改测试副本中的 `api.telegram.org`）。覆盖：签名 20 项、OTA 9 项、配对握手 17 项、所有者锁定 14 项、换 Bot 凭证 Agent 17 项 / Master 13 项；双栈与汇总：`/trigger_ipmode` 11 项（PATH 注入假 `ip`/`curl` 模拟 v6 正常 / WARP / 无路由）、`/report_data` 9 项（按真实日志格式构造）、模块地址族选择、`tg_report.sh` 去重与分族 6 项、Master 菜单与切换 12 项、控制台与每日触发 6 项、汇总分段（120 节点按 UTF-16 计长）与真实签名端到端拉取。**尚未在真实 VPS + 真实 Telegram 上跑过完整链路。**
+仓库 `tests/` 目录包含可自动化运行的回归测试：`tests/test_report_stats.sh`（PR #116 + 单栈 v4/v6 + 双栈分族 + 非法参数拦截）与 `tests/test_master_ui_helpers.sh`（`render_ui`/`render_msg` 特殊字符 JSON 构造、多 `CHAT_ID` `.last_ui_id_${CHAT_ID}` 隔离、48h 删除失败降级剥离按钮、`OWNER_CHAT_ID` 鉴权前禁删气泡）。第二轮所有安全改动另在本地沙箱验证：从 `core/agent_daemon.sh` 抽取 `webhook.py`（`/opt/ip_sentinel` 下放临时证书与配置）真实运行，从 `master/tg_master.sh` 抽取 `canonical_query` / `generate_signed_url` / `call_agent` 等函数与代码块对其发请求；Telegram 接口用本地假服务替代（仅改测试副本中的 `api.telegram.org`）。覆盖：签名 20 项、OTA 9 项、配对握手 17 项、所有者锁定 14 项、换 Bot 凭证 Agent 17 项 / Master 13 项；双栈与汇总：`/trigger_ipmode` 11 项（PATH 注入假 `ip`/`curl` 模拟 v6 正常 / WARP / 无路由）、`/report_data` 9 项（按真实日志格式构造）、模块地址族选择、`tg_report.sh` 去重与分族 6 项、Master 菜单与切换 12 项、控制台与每日触发 6 项、汇总分段（120 节点按 UTF-16 计长）与真实签名端到端拉取。**新版本 `4.3.6-hardened.1` 尚未在真实 VPS + 真实 Telegram 上跑过完整链路。**
 
 ### 2.5 已知限制 / 未做
 
@@ -88,8 +88,8 @@
 | 移植上游 #102 换 Bot 凭证 | ✅ 完成 |
 | README 公共网关数据流向说明 | ✅ 完成 |
 | 司令部选择养护 IP（双栈）+ 汇总简报 | ✅ 完成 |
-| 真机验证完整升级链路 | ⏳ 待做 |
-| 上游变更同步（上游 v4.3.3~4.3.5 的 UI 改动未移植） | ⏳ 按需 |
+| 真机验证完整升级链路（`4.3.6-hardened.1`） | ⏳ 待做 |
+| 上游变更同步（批次 1 地区数据 + 批次 2 安全补缺/PR #116 双栈 + 批次 3 Master UI 沉底重绘） | ✅ 完成 |
 | 公共网关模式签名兼容 | 💤 可选 |
 
 ## 4. 铁律
