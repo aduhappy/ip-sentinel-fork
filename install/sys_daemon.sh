@@ -57,15 +57,15 @@ do_deploy_core() {
     curl -fsSL --connect-timeout 10 --retry 3 "${REPO_RAW_URL}/core/runner.sh" -o "${TMP_CORE}/runner.sh"
     curl -fsSL --connect-timeout 10 --retry 3 "${REPO_RAW_URL}/core/updater.sh" -o "${TMP_CORE}/updater.sh"
     curl -fsSL --connect-timeout 10 --retry 3 "${REPO_RAW_URL}/core/tg_report.sh" -o "${TMP_CORE}/tg_report.sh"
+    curl -fsSL --connect-timeout 10 --retry 3 "${REPO_RAW_URL}/core/extract_report_stats.sh" -o "${TMP_CORE}/extract_report_stats.sh"
     curl -fsSL --connect-timeout 10 --retry 3 "${REPO_RAW_URL}/core/agent_daemon.sh" -o "${TMP_CORE}/agent_daemon.sh"
     curl -fsSL --connect-timeout 10 --retry 3 "${REPO_RAW_URL}/core/uninstall.sh" -o "${TMP_CORE}/uninstall.sh"
     curl -fsSL --connect-timeout 10 --retry 3 "${REPO_RAW_URL}/core/mod_google.sh" -o "${TMP_CORE}/mod_google.sh"
     curl -fsSL --connect-timeout 10 --retry 3 "${REPO_RAW_URL}/core/mod_trust.sh" -o "${TMP_CORE}/mod_trust.sh"
     curl -fsSL --connect-timeout 10 --retry 3 "${REPO_RAW_URL}/core/mod_quality.sh" -o "${TMP_CORE}/mod_quality.sh"
 
-    # 🛡️ 终极自检墙：任意核心文件缺失、长度为零或存在语法错误（如下载被截断），直接熔断放弃覆写，确保宿主不宕机
-    # （此前仅检查 runner.sh 与 agent_daemon.sh，其余 6 个模块损坏时仍会被覆盖上线）
-    for CORE_FILE in runner.sh updater.sh tg_report.sh agent_daemon.sh uninstall.sh mod_google.sh mod_trust.sh mod_quality.sh; do
+    # 🛡️ 终极自检墙：9/9 核心文件任意缺失、长度为零或存在语法错误（如下载被截断），直接熔断放弃覆写，确保宿主不宕机
+    for CORE_FILE in runner.sh updater.sh tg_report.sh extract_report_stats.sh agent_daemon.sh uninstall.sh mod_google.sh mod_trust.sh mod_quality.sh; do
         if [ ! -s "${TMP_CORE}/${CORE_FILE}" ] || ! bash -n "${TMP_CORE}/${CORE_FILE}" 2>/dev/null; then
             echo -e "\033[31m❌ 致命错误：核心代码 ${CORE_FILE} 拉取失败或已损坏！网络阻断或 GitHub Raw 异常。\033[0m"
             echo "🛡️ 防砖机制触发：已中止覆盖，旧版哨兵引擎仍安全存活中。"

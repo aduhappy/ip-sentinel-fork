@@ -237,8 +237,8 @@ def build_report_data():
         return cfg.get('PUBLIC_IP', '').strip('[]') if f == legacy_fam else ''
 
     stats = {f: {'ip': fam_ip(f),
-                 'google': {'total': 0, 'ok': 0, 'fail': 0, 'warn': 0, 'last': '', 'last_time': ''},
-                 'trust': {'total': 0, 'ok': 0, 'fail': 0}} for f in fams}
+                 'google': {'started': 0, 'ended': 0, 'total': 0, 'ok': 0, 'fail': 0, 'warn': 0, 'abort': 0, 'last': '', 'last_time': ''},
+                 'trust': {'started': 0, 'ended': 0, 'total': 0, 'ok': 0, 'fail': 0}} for f in fams}
     cutoff = datetime.datetime.utcnow() - datetime.timedelta(hours=24)
     line_re = re.compile(r'^\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) UTC\] \[v[^\]]*\] \[([^\]]*)\] \[(Google|Trust)\s*([46]?)\s*\]')
     lines = collections.deque(maxlen=20000)
@@ -261,16 +261,22 @@ def build_report_data():
             continue
         bucket = stats[fam]['google' if mod == 'Google' else 'trust']
         if level == 'START':
+            bucket['started'] += 1
+        elif level == 'SCORE':
+            # 与 PR #116 对齐：SCORE 为已结束轮次权威判据，total/ended 均以 SCORE 计数，仅在 SCORE 行统计结果 emoji
+            bucket['ended'] += 1
             bucket['total'] += 1
-        if '✅' in line:
-            bucket['ok'] += 1
-        if '❌' in line:
-            bucket['fail'] += 1
-        if mod == 'Google' and '⚠️' in line:
-            bucket['warn'] += 1
-        if mod == 'Google' and level == 'SCORE' and '自检结论: ' in line:
-            bucket['last'] = line.split('自检结论: ', 1)[1].strip()
-            bucket['last_time'] = m.group(1)
+            if '✅' in line:
+                bucket['ok'] += 1
+            if '❌' in line:
+                bucket['fail'] += 1
+            if mod == 'Google' and '⚠️' in line:
+                bucket['warn'] += 1
+            if mod == 'Google' and '🚨' in line:
+                bucket['abort'] += 1
+            if mod == 'Google' and '自检结论:' in line:
+                bucket['last'] = line.split('自检结论:', 1)[1].strip()
+                bucket['last_time'] = m.group(1)
     return {
         'node': cfg.get('NODE_NAME', ''),
         'alias': cfg.get('NODE_ALIAS', cfg.get('NODE_NAME', '')),

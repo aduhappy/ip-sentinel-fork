@@ -15,8 +15,8 @@ MODULES=(
 
 for mod in "${MODULES[@]}"; do
     curl -fsSL --connect-timeout 10 --retry 3 "${REPO_RAW_URL}/install/${mod}?t=$(date +%s)" -o "${SECURE_TMP}/${mod}"
-    if [ ! -s "${SECURE_TMP}/${mod}" ]; then
-        echo -e "\033[31m❌ 致命错误：中枢依赖模块 [${mod}] 装载失败！\033[0m"
+    if [ ! -s "${SECURE_TMP}/${mod}" ] || ! bash -n "${SECURE_TMP}/${mod}" 2>/dev/null; then
+        echo -e "\033[31m❌ 致命错误：中枢依赖模块 [${mod}] 装载失败或语法受损！\033[0m"
         exit 1
     fi
     source "${SECURE_TMP}/${mod}"
