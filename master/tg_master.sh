@@ -59,10 +59,47 @@ get_flag() {
     echo "$flag"
 }
 
+# --- [UI Helpers Start] ---
+# [安全] 清洗 chat_id 仅保留数字与负号，避免路径穿越并实现按会话隔离 .last_ui_id_${CHAT_ID}
+sanitize_chat_id() {
+    printf '%s' "$1" | tr -cd '0-9-'
+}
+
+last_ui_file() {
+    local safe_cid
+    safe_cid=$(sanitize_chat_id "$1")
+    [ -z "$safe_cid" ] && return 1
+    printf '%s/.last_ui_id_%s' "${MASTER_DIR:-/opt/ip_sentinel_master}" "$safe_cid"
+}
+
+# 以 JSON 方式发送 Markdown 文本（内容含 % & " \ 换行等字符时比表单编码的 send_msg 安全，规避 #E6）
+# 传第 3 参数 --raw 时输出 Telegram API 原始 JSON 响应，供 render_msg 提取新 message_id
+send_json_text() {
+    local payload
+    payload=$(jq -cn --arg cid "$1" --arg txt "$2" '{chat_id: $cid, text: $txt, parse_mode: "Markdown", disable_web_page_preview: true}')
+    [ -z "$payload" ] && return 1
+    if [ "${3:-}" = "--raw" ]; then
+        curl -s --connect-timeout 5 -m 10 -X POST "https://api.telegram.org/bot${TG_TOKEN}/sendMessage" \
+            -H "Content-Type: application/json" -d "$payload"
+    else
+        curl -s --connect-timeout 5 -m 10 -X POST "https://api.telegram.org/bot${TG_TOKEN}/sendMessage" \
+            -H "Content-Type: application/json" -d "$payload" > /dev/null
+    fi
+}
+
+# 以 jq -cn 安全构造带内联键盘的 Markdown 消息（传第 4 参数 --raw 时输出原始 JSON 响应）
 send_ui() {
-    curl -s --connect-timeout 5 -m 10 -X POST "https://api.telegram.org/bot${TG_TOKEN}/sendMessage" \
-        -H "Content-Type: application/json" \
-        -d "{\"chat_id\":\"$1\",\"text\":\"$2\",\"parse_mode\":\"Markdown\",\"reply_markup\":{\"inline_keyboard\":$3}}" > /dev/null
+    local payload
+    payload=$(jq -cn --arg cid "$1" --arg txt "$2" --argjson kb "$3" \
+        '{chat_id: $cid, text: $txt, parse_mode: "Markdown", disable_web_page_preview: true, reply_markup: {inline_keyboard: $kb}}')
+    [ -z "$payload" ] && return 1
+    if [ "${4:-}" = "--raw" ]; then
+        curl -s --connect-timeout 5 -m 10 -X POST "https://api.telegram.org/bot${TG_TOKEN}/sendMessage" \
+            -H "Content-Type: application/json" -d "$payload"
+    else
+        curl -s --connect-timeout 5 -m 10 -X POST "https://api.telegram.org/bot${TG_TOKEN}/sendMessage" \
+            -H "Content-Type: application/json" -d "$payload" > /dev/null
+    fi
 }
 
 send_msg() {
@@ -70,16 +107,116 @@ send_msg() {
         -d "chat_id=$1" -d "text=$2" -d "parse_mode=Markdown" > /dev/null
 }
 
-edit_msg() {
-    curl -s --connect-timeout 5 -m 10 -X POST "https://api.telegram.org/bot${TG_TOKEN}/editMessageText" \
-        -d "chat_id=$1" -d "message_id=$2" -d "text=$3" -d "parse_mode=Markdown" > /dev/null
+# [安全] 清理旧 UI 面板：优先物理删除；若超 Telegram 48h 限制删除失败，则剥离内联键盘防止误点
+clear_ui_message() {
+    local chat_id="$1"
+    local msg_id="$2"
+    [ -z "$chat_id" ] && return 0
+    [[ ! "$msg_id" =~ ^[0-9]+$ ]] && return 0
+
+    local del_payload del_res strip_payload
+    del_payload=$(jq -cn --arg cid "$chat_id" --argjson mid "$msg_id" '{chat_id: $cid, message_id: $mid}')
+    del_res=$(curl -s --connect-timeout 5 -m 10 -X POST "https://api.telegram.org/bot${TG_TOKEN}/deleteMessage" \
+        -H "Content-Type: application/json" -d "$del_payload")
+
+    if ! printf '%s' "$del_res" | jq -e '.ok == true' >/dev/null 2>&1; then
+        strip_payload=$(jq -cn --arg cid "$chat_id" --argjson mid "$msg_id" \
+            '{chat_id: $cid, message_id: $mid, reply_markup: {inline_keyboard: []}}')
+        curl -s --connect-timeout 5 -m 10 -X POST "https://api.telegram.org/bot${TG_TOKEN}/editMessageReplyMarkup" \
+            -H "Content-Type: application/json" -d "$strip_payload" > /dev/null
+    fi
 }
 
-edit_ui() {
-    curl -s --connect-timeout 5 -m 10 -X POST "https://api.telegram.org/bot${TG_TOKEN}/editMessageText" \
-        -H "Content-Type: application/json" \
-        -d "{\"chat_id\":\"$1\",\"message_id\":\"$2\",\"text\":\"$3\",\"parse_mode\":\"Markdown\",\"reply_markup\":{\"inline_keyboard\":$4}}" > /dev/null
+# [安全] 仅在所有者鉴权通过且非按钮回调场景下清理用户指令气泡（如 /start、/menu）
+delete_user_cmd_bubble() {
+    local chat_id="$1"
+    local user_msg_id="$2"
+    local cb_id="$3"
+    local is_official="${4:-false}"
+    local owner_id="${5:-}"
+
+    if [ "$is_official" != "true" ]; then
+        [ -z "$owner_id" ] && return 0
+        [ "$chat_id" != "$owner_id" ] && return 0
+    fi
+    [ -n "$cb_id" ] && return 0
+    [[ ! "$user_msg_id" =~ ^[0-9]+$ ]] && return 0
+
+    local del_payload
+    del_payload=$(jq -cn --arg cid "$chat_id" --argjson mid "$user_msg_id" '{chat_id: $cid, message_id: $mid}')
+    curl -s --connect-timeout 5 -m 10 -X POST "https://api.telegram.org/bot${TG_TOKEN}/deleteMessage" \
+        -H "Content-Type: application/json" -d "$del_payload" > /dev/null
 }
+
+# [核心重构] UI 沉底重绘引擎：抹杀旧面板堆积，永远在最底部唤出新视图并按 CHAT_ID 隔离追踪
+render_ui() {
+    local chat_id="$1"
+    local msg_id="$2"
+    local text="$3"
+    local buttons="$4"
+    local ui_file=""
+    ui_file=$(last_ui_file "$chat_id") || ui_file=""
+
+    if [ -n "$msg_id" ]; then
+        clear_ui_message "$chat_id" "$msg_id"
+        if [ -n "$ui_file" ] && [ -f "$ui_file" ]; then
+            local prev_ui
+            prev_ui=$(cat "$ui_file" 2>/dev/null | tr -cd '0-9')
+            if [ -n "$prev_ui" ] && [ "$prev_ui" != "$msg_id" ]; then
+                clear_ui_message "$chat_id" "$prev_ui"
+            fi
+        fi
+    else
+        if [ -n "$ui_file" ] && [ -f "$ui_file" ]; then
+            local last_ui
+            last_ui=$(cat "$ui_file" 2>/dev/null | tr -cd '0-9')
+            [ -n "$last_ui" ] && clear_ui_message "$chat_id" "$last_ui"
+        fi
+    fi
+    [ -n "$ui_file" ] && rm -f "$ui_file"
+
+    local res new_id
+    res=$(send_ui "$chat_id" "$text" "$buttons" --raw)
+    new_id=$(printf '%s' "$res" | jq -r '.result.message_id // empty' 2>/dev/null | tr -cd '0-9')
+    if [ -n "$ui_file" ] && [ -n "$new_id" ]; then
+        printf '%s\n' "$new_id" > "$ui_file"
+    fi
+}
+
+# [核心重构] 文本沉底重绘引擎：清理旧面板后统一经 send_json_text (jq -cn) 发送纯文本回执，规避 #E6 并更新 .last_ui_id_${CHAT_ID}
+render_msg() {
+    local chat_id="$1"
+    local msg_id="$2"
+    local text="$3"
+    local ui_file=""
+    ui_file=$(last_ui_file "$chat_id") || ui_file=""
+
+    if [ -n "$msg_id" ]; then
+        clear_ui_message "$chat_id" "$msg_id"
+        if [ -n "$ui_file" ] && [ -f "$ui_file" ]; then
+            local prev_ui
+            prev_ui=$(cat "$ui_file" 2>/dev/null | tr -cd '0-9')
+            if [ -n "$prev_ui" ] && [ "$prev_ui" != "$msg_id" ]; then
+                clear_ui_message "$chat_id" "$prev_ui"
+            fi
+        fi
+    else
+        if [ -n "$ui_file" ] && [ -f "$ui_file" ]; then
+            local last_ui
+            last_ui=$(cat "$ui_file" 2>/dev/null | tr -cd '0-9')
+            [ -n "$last_ui" ] && clear_ui_message "$chat_id" "$last_ui"
+        fi
+    fi
+    [ -n "$ui_file" ] && rm -f "$ui_file"
+
+    local res new_id
+    res=$(send_json_text "$chat_id" "$text" --raw)
+    new_id=$(printf '%s' "$res" | jq -r '.result.message_id // empty' 2>/dev/null | tr -cd '0-9')
+    if [ -n "$ui_file" ] && [ -n "$new_id" ]; then
+        printf '%s\n' "$new_id" > "$ui_file"
+    fi
+}
+# --- [UI Helpers End] ---
 
 # [SQLite 终极并发架构] 激活高并发 WAL 引擎防锁库，并设置安全锁时延
 db_exec() {
@@ -236,14 +373,6 @@ ipmode_button_row() {
         *) label="安装默认" ;;
     esac
     echo "[{\"text\":\"🌐 养护 IP: ${label}\",\"callback_data\":\"ipmode_menu:$1\"}]"
-}
-
-# 以 JSON 方式发送 Markdown 文本（内容含 % & 等字符时比表单编码的 send_msg 安全）
-send_json_text() {
-    local payload
-    payload=$(jq -cn --arg cid "$1" --arg txt "$2" '{chat_id: $cid, text: $txt, parse_mode: "Markdown", disable_web_page_preview: true}')
-    curl -s --connect-timeout 5 -m 10 -X POST "https://api.telegram.org/bot${TG_TOKEN}/sendMessage" \
-        -H "Content-Type: application/json" -d "$payload" > /dev/null
 }
 
 # ==========================================================
@@ -487,8 +616,9 @@ while true; do
             
             CHAT_ID=$(echo "$UPDATE" | jq -r '.message.chat.id // .callback_query.message.chat.id')
 
-            # [安全漏洞 #106 修复] 严格区分消息文本与按钮回调源，并提前提取交互回调 ID
+            # [安全漏洞 #106 修复] 严格区分消息文本与按钮回调源，并提前提取交互回调 ID 与用户消息 ID（仅在鉴权后使用）
             MSG_TEXT=$(echo "$UPDATE" | jq -r '.message.text // empty')
+            USER_MSG_ID=$(echo "$UPDATE" | jq -r '.message.message_id // empty')
             CB_DATA=$(echo "$UPDATE" | jq -r '.callback_query.data // empty')
             CB_ID=$(echo "$UPDATE" | jq -r '.callback_query.id // empty')
             MSG_ID=$(echo "$UPDATE" | jq -r '.callback_query.message.message_id // empty')
@@ -537,11 +667,12 @@ while true; do
                             -d "show_alert=false" > /dev/null
                     fi
 
-                    # 无损修改原消息，擦除入库按钮保留逃生舱
-                    if [ -n "$MSG_ID" ]; then
+                    # 无损修改原消息，擦除入库按钮保留逃生舱（jq -cn 安全构造 JSON）
+                    if [[ "$MSG_ID" =~ ^[0-9]+$ ]]; then
+                        SVQ_PAYLOAD=$(jq -cn --arg cid "$CHAT_ID" --argjson mid "$MSG_ID" --arg nid "$NODE_ID" \
+                            '{chat_id: $cid, message_id: $mid, reply_markup: {inline_keyboard: [[{text: "✅ 此报告已存档", callback_data: "ignore"}], [{text: "⚙️ 调出该节点控制台", callback_data: ("manage:" + $nid)}]]}}')
                         curl -s --connect-timeout 5 -m 10 -X POST "https://api.telegram.org/bot${TG_TOKEN}/editMessageReplyMarkup" \
-                            -H "Content-Type: application/json" \
-                            -d "{\"chat_id\":\"${CHAT_ID}\",\"message_id\":\"${MSG_ID}\",\"reply_markup\":{\"inline_keyboard\":[[{\"text\":\"✅ 此报告已存档\",\"callback_data\":\"ignore\"}],[{\"text\":\"⚙️ 调出该节点控制台\",\"callback_data\":\"manage:${NODE_ID}\"}]]}}" > /dev/null
+                            -H "Content-Type: application/json" -d "$SVQ_PAYLOAD" > /dev/null
                     fi
                 else
                     if [ -n "$CB_ID" ]; then
@@ -580,11 +711,13 @@ while true; do
             if [[ "$REPLY_TO_TEXT" == *"🔁 请回复本消息填写新 Bot 凭证"* ]] || \
                { [ "$RECONFIG_PENDING_AGE" -lt 600 ] && [[ "$TEXT" =~ [0-9]{6,}:[A-Za-z0-9_-]{30,} ]]; }; then
                 rm -f "$RECONFIG_PENDING_FILE"
-                # [安全] 读取后立即删除含明文 Token 的用户消息（私聊中 Bot 可删除对方消息）
-                IN_MSG_ID=$(echo "$UPDATE" | jq -r '.message.message_id // empty')
-                if [ -n "$IN_MSG_ID" ]; then
+                # [安全] 读取后立即删除含明文 Token 的用户消息（私聊中 Bot 可删除对方消息），并清空 USER_MSG_ID 防冲突
+                IN_MSG_ID="$USER_MSG_ID"
+                USER_MSG_ID=""
+                if [[ "$IN_MSG_ID" =~ ^[0-9]+$ ]]; then
+                    RECONFIG_DEL_PAYLOAD=$(jq -cn --arg cid "$CHAT_ID" --argjson mid "$IN_MSG_ID" '{chat_id: $cid, message_id: $mid}')
                     curl -s --connect-timeout 5 -m 10 -X POST "https://api.telegram.org/bot${TG_TOKEN}/deleteMessage" \
-                        -d "chat_id=${CHAT_ID}" -d "message_id=${IN_MSG_ID}" > /dev/null
+                        -H "Content-Type: application/json" -d "$RECONFIG_DEL_PAYLOAD" > /dev/null
                 fi
                 # 兼容上下两行或单行空格分隔
                 TEXT="do_reconfig:$(printf '%s' "$TEXT" | tr '\n\t' '  ' | tr -s ' ' | sed 's/^ //; s/ $//')"
@@ -737,26 +870,29 @@ except ValueError:
                     while IFS='|' read -r REGION_NAME NODE_COUNT; do
                         [ -z "$REGION_NAME" ] && REGION_NAME="UNKNOWN"
                         FLAG=$(get_flag "$REGION_NAME")
-                        BTNS="$BTNS[{\"text\":\"$FLAG $REGION_NAME ($NODE_COUNT 台)\",\"callback_data\":\"region:$REGION_NAME\"}],"
+                        BTNS="$BTNS[{\"text\":\"$FLAG $REGION_NAME ($NODE_COUNT 台已登记)\",\"callback_data\":\"region:$REGION_NAME\"}],"
                     done <<< "$REGION_DATA"
                     BTNS="${BTNS%,}]"
-                    send_ui "$CHAT_ID" "🌍 **全视界战略雷达**\n请选择要检阅的战区：" "$BTNS"
+                    render_ui "$CHAT_ID" "" $'🌍 **全视界战略雷达**\n请选择要检阅的战区：' "$BTNS"
                 fi
                 continue
             fi
 
             # ----------------------------------------------------------
-            # [业务流 D] 控制中枢指令集与面板呈现引擎
+            # [业务流 D] 控制中枢指令集与沉底呈现引擎
             # ----------------------------------------------------------
             case "$TEXT" in
-                "/start"|"/menu")
+                "/start"|"/menu"|"/start@"*|"/menu@"*)
+                    # 仅在 OWNER_CHAT_ID 所有者鉴权通过后清理纯文本指令气泡，不与换 Bot 凭证删 Token 冲突
+                    delete_user_cmd_bubble "$CHAT_ID" "$USER_MSG_ID" "$CB_ID" "${IS_OFFICIAL_GATEWAY:-false}" "${OWNER_CHAT_ID:-}"
+
                     REMOTE_VER=$(curl -s -m 2 "${REPO_RAW_URL}/version.txt" | grep "^MASTER_VERSION=" | cut -d'=' -f2 | tr -d '[:space:]')
                     VER_INFO="当前版本: \`v${MASTER_VERSION}\`"
                     
                     BTN_MASTER_OTA=""
                     if [ -n "$REMOTE_VER" ]; then
                         if [ "$REMOTE_VER" != "$MASTER_VERSION" ]; then
-                            VER_INFO="${VER_INFO}\n✨ **发现新版本**: \`v${REMOTE_VER}\` (可执行中枢热重载)"
+                            VER_INFO="${VER_INFO}"$'\n'"✨ **发现新版本**: \`v${REMOTE_VER}\` (可执行中枢热重载)"
                             if [ "$IS_OFFICIAL_GATEWAY" != "true" ] && [ "${ENABLE_MASTER_OTA:-false}" == "true" ]; then
                                 BTN_MASTER_OTA="[{\"text\":\"🆙 升级控制中枢至 v${REMOTE_VER}\",\"callback_data\":\"master_ota_confirm\"}],"
                             fi
@@ -773,9 +909,9 @@ except ValueError:
                         BTNS="[[{\"text\":\"🌍 进入全球雷达 (管理节点)\",\"callback_data\":\"list_nodes\"}], [{\"text\":\"🚀 唤醒全局巡逻\",\"callback_data\":\"all_run\"}, {\"text\":\"📊 获取全局简报\",\"callback_data\":\"all_reports\"}], [{\"text\":\"🌟 前往 GitHub 点亮星标\",\"url\":\"https://github.com/hotyue/IP-Sentinel\"}]]"
                     fi
                     DISP_MASTER="${MASTER_NODE_NAME:-未命名中枢}"
-                    # [UI 微调] 移除 📍 棒棒糖图标，保持与 "当前版本: " 的 4 个汉字对齐
-                    TEXT_MSG="🛡️ **IP-Sentinel 控制中枢**\n${VER_INFO}\n中枢节点: \`${DISP_MASTER}\`\n\n📊 节点状态: 共有 \`${NODE_COUNT}\` 台节点在线\n欢迎回来，管理者。请下达系统指令："
-                    send_ui "$CHAT_ID" "$TEXT_MSG" "$BTNS"
+                    # [文案修正] 明确“已登记”语义，避免误导为“实时心跳在线”
+                    TEXT_MSG="🛡️ **IP-Sentinel 控制中枢**"$'\n'"${VER_INFO}"$'\n'"中枢节点: \`${DISP_MASTER}\`"$'\n\n'"📋 档案库: 已登记 \`${NODE_COUNT}\` 台节点"$'\n'"欢迎回来，管理者。请下达系统指令："
+                    render_ui "$CHAT_ID" "$MSG_ID" "$TEXT_MSG" "$BTNS"
                     ;;
                     
                 "reconfig_confirm")
@@ -783,13 +919,14 @@ except ValueError:
                     [ -z "$CB_ID" ] && continue
                     [ "$IS_OFFICIAL_GATEWAY" == "true" ] && continue
                     CONFIRM_BTNS="[[{\"text\":\"🚨 确认切换，填写新凭证\",\"callback_data\":\"reconfig_input\"}], [{\"text\":\"取消操作\",\"callback_data\":\"/start\"}]]"
-                    WARNING_MSG="☢️ **【最高指令：全舰队切换 Bot 凭证】**\n\n将向您名下**开启 OTA 权限且已固定证书**的节点下发凭证切换指令，各节点会：\n1. 用新 Token 验证身份，并向新 Bot 发送注册暗号（含配对密钥）。\n2. 原子重写本地凭证 (Token / Chat ID / API 地址)，无需重启。\n\n⚠️ **风险提示**：\n1. 切换后节点战报发往新 Bot。本司令部需改用新 Token（或在新机器部署新司令部），并把注册暗号转发给新 Bot 入库。\n2. 未开启 OTA 或未固定证书的节点不会下发（防止 Token 经未校验的连接泄露），需 SSH 处理。\n3. 新司令部接管后请停止旧司令部，防止双司令部抢注。\n\n**是否确定执行切换？**"
-                    send_ui "$CHAT_ID" "$WARNING_MSG" "$CONFIRM_BTNS"
+                    WARNING_MSG=$'☢️ **【最高指令：全舰队切换 Bot 凭证】**\n\n将向您名下**开启 OTA 权限且已固定证书**的节点下发凭证切换指令，各节点会：\n1. 用新 Token 验证身份，并向新 Bot 发送注册暗号（含配对密钥）。\n2. 原子重写本地凭证 (Token / Chat ID / API 地址)，无需重启。\n\n⚠️ **风险提示**：\n1. 切换后节点战报发往新 Bot。本司令部需改用新 Token（或在新机器部署新司令部），并把注册暗号转发给新 Bot 入库。\n2. 未开启 OTA 或未固定证书的节点不会下发（防止 Token 经未校验的连接泄露），需 SSH 处理。\n3. 新司令部接管后请停止旧司令部，防止双司令部抢注。\n\n**是否确定执行切换？**'
+                    render_ui "$CHAT_ID" "$MSG_ID" "$WARNING_MSG" "$CONFIRM_BTNS"
                     ;;
 
                 "reconfig_input")
                     [ -z "$CB_ID" ] && continue
                     [ "$IS_OFFICIAL_GATEWAY" == "true" ] && continue
+                    clear_ui_message "$CHAT_ID" "$MSG_ID"
                     date +%s > "$RECONFIG_PENDING_FILE"
                     # 纯文本提示 + jq 构造 JSON，避免 Markdown 反引号在 shell 中被当作命令替换（上游 #102 后续修复的根因）
                     PROMPT_JSON=$(jq -cn --arg cid "$CHAT_ID" --arg txt "🔁 请回复本消息填写新 Bot 凭证:
@@ -860,8 +997,8 @@ except ValueError:
                     # [安全漏洞 #106 修复] 拦截未授权纯文本消息（全舰队 Agent OTA 按各节点 enable_ota 控制，不绑 ENABLE_MASTER_OTA）
                     if [ -z "$CB_ID" ]; then send_msg "$CHAT_ID" "⛔ 安全拦截：非法特权执行环境。"; continue; fi
                     CONFIRM_BTNS="[[{\"text\":\"🚨 我已了解风险，下发核按钮指令！\",\"callback_data\":\"all_ota_execute\"}], [{\"text\":\"取消操作\",\"callback_data\":\"/start\"}]]"
-                    WARNING_MSG="☢️ **【最高指令：全舰队 OTA 升级】**\n\n此操作将向您名下**所有开启 OTA 权限的节点**下发重组指令，强制从云端拉取最新代码并进行热重载。\n\n⚠️ **核按钮风险提示**：\n1. 升级过程中守护进程会短暂重启，节点可能出现临时离线。\n2. 若遇 GitHub 源屏蔽或网络极度恶劣，少数节点可能需要手动干预。\n\n**是否确定挂载并执行 OTA 指令？**"
-                    send_ui "$CHAT_ID" "$WARNING_MSG" "$CONFIRM_BTNS"
+                    WARNING_MSG=$'☢️ **【最高指令：全舰队 OTA 升级】**\n\n此操作将向您名下**所有开启 OTA 权限的节点**下发重组指令，强制从云端拉取最新代码并进行热重载。\n\n⚠️ **核按钮风险提示**：\n1. 升级过程中守护进程会短暂重启，节点可能出现临时离线。\n2. 若遇 GitHub 源屏蔽或网络极度恶劣，少数节点可能需要手动干预。\n\n**是否确定挂载并执行 OTA 指令？**'
+                    render_ui "$CHAT_ID" "$MSG_ID" "$WARNING_MSG" "$CONFIRM_BTNS"
                     ;;
 
                 "all_ota_execute")
@@ -872,13 +1009,13 @@ except ValueError:
 	                    NODE_DATA=$(db_exec "SELECT node_name, agent_ip, agent_port, IFNULL(cert_fp, '') FROM nodes WHERE chat_id='$CHAT_ID' AND enable_ota='true';")
 	                    # [安全] 哈希为必填项：拿不到升级包哈希即中止，绝不下发无校验的 OTA（新 Agent 也会以 400 拒收）
 	                    if [ -z "$OTA_VERIFY_HASH" ]; then
-	                        send_msg "$CHAT_ID" "❌ **OTA 已取消**：司令部无法从仓库拉取升级包 (core/install.sh) 计算完整性哈希。%0A🔒 为防止节点在无校验状态下执行升级，本次指令未下发，请检查 Master 网络后重试。"
+	                        render_msg "$CHAT_ID" "$MSG_ID" $'❌ **OTA 已取消**：司令部无法从仓库拉取升级包 (core/install.sh) 计算完整性哈希。\n🔒 为防止节点在无校验状态下执行升级，本次指令未下发，请检查 Master 网络后重试。'
 	                    elif [ -z "$NODE_DATA" ]; then
-	                        send_msg "$CHAT_ID" "⚠️ 您名下暂无开启 OTA 权限的在线节点。"
+	                        render_msg "$CHAT_ID" "$MSG_ID" "⚠️ 您名下暂无开启 OTA 权限的已登记节点。"
 	                    else
 	                        OTA_REF_LINE="⚠️ 未能锁定提交（GitHub API 不可达或自建镜像），按分支地址拉取"
 	                        [ -n "$OTA_REF" ] && OTA_REF_LINE="📌 锁定提交: \`${OTA_REF:0:12}\`"
-	                        send_msg "$CHAT_ID" "📢 **司令部指令下达：正在唤醒全舰队执行 OTA 升级...**%0A🔒 升级包指纹: \`${OTA_VERIFY_HASH}\`%0A${OTA_REF_LINE}%0A*(节点升级成功后会主动发回新的入库确认，请注意查收)*"
+	                        render_msg "$CHAT_ID" "$MSG_ID" "📢 **司令部指令下达：正在唤醒全舰队执行 OTA 升级...**"$'\n'"🔒 升级包指纹: \`${OTA_VERIFY_HASH}\`"$'\n'"${OTA_REF_LINE}"$'\n'"*(节点升级成功后会主动发回新的入库确认，请注意查收)*"
 		                        # [P1-008] 批量 OTA 结果汇总：后台子 shell 的变量累加不可见，改用临时文件收集各节点回执
 		                        OTA_RPT="/tmp/ota_report_$$.log"
 		                        : > "$OTA_RPT"
@@ -902,17 +1039,17 @@ except ValueError:
 		                                OTA_OK_N=$((OTA_OK_N + 1))
 		                            else
 		                                OTA_FAIL_N=$((OTA_FAIL_N + 1))
-		                                OTA_FAIL_LIST="${OTA_FAIL_LIST}%0A- \`${NN}\` (${RESP})"
+		                                OTA_FAIL_LIST="${OTA_FAIL_LIST}"$'\n'"- \`${NN}\` (${RESP})"
 		                            fi
 		                        done < "$OTA_RPT"
 		                        rm -f "$OTA_RPT"
 		                        OTA_SUMMARY="📡 **全网 OTA 结果回执汇总**：成功 \`${OTA_OK_N}\` 台，失败 \`${OTA_FAIL_N}\` 台"
 		                        if [ "$OTA_FAIL_N" -gt 0 ]; then
 		                            OTA_HINT=""
-		                            [[ "$OTA_FAIL_LIST" == *"Request Expired"* ]] && OTA_HINT="%0A%0A⏱️ \`Request Expired\` 表示节点与司令部时钟相差超过 60 秒，请在两端开启 NTP 时间同步后重试。"
-		                            send_msg "$CHAT_ID" "${OTA_SUMMARY}%0A❌ 失败节点:${OTA_FAIL_LIST}${OTA_HINT}"
+		                            [[ "$OTA_FAIL_LIST" == *"Request Expired"* ]] && OTA_HINT=$'\n\n⏱️ `Request Expired` 表示节点与司令部时钟相差超过 60 秒，请在两端开启 NTP 时间同步后重试。'
+		                            send_json_text "$CHAT_ID" "${OTA_SUMMARY}"$'\n'"❌ 失败节点:${OTA_FAIL_LIST}${OTA_HINT}"
 		                        else
-		                            send_msg "$CHAT_ID" "${OTA_SUMMARY}%0A🎉 全舰队 OTA 已全部受理成功！"
+		                            send_json_text "$CHAT_ID" "${OTA_SUMMARY}"$'\n'"🎉 全舰队 OTA 已全部受理成功！"
 		                        fi
 		                    fi
                     ;;
@@ -924,12 +1061,8 @@ except ValueError:
                         continue
                     fi
                     CONFIRM_BTNS="[[{\"text\":\"🚨 确认重构司令部\",\"callback_data\":\"master_ota_execute\"}], [{\"text\":\"取消操作\",\"callback_data\":\"/start\"}]]"
-                    WARNING_MSG="☢️ **【最高指令：中枢金蝉脱壳】**\n\n此操作将拉取最新源码并强行覆盖司令部核心进程。\n\n⚠️ **风险提示**：\n升级期间司令部将短暂失联（约3-5秒）。完成后会自动发送捷报。\n\n**是否确定执行司令部自我升级？**"
-                    if [ -n "$MSG_ID" ]; then
-                        edit_ui "$CHAT_ID" "$MSG_ID" "$WARNING_MSG" "$CONFIRM_BTNS"
-                    else
-                        send_ui "$CHAT_ID" "$WARNING_MSG" "$CONFIRM_BTNS"
-                    fi
+                    WARNING_MSG=$'☢️ **【最高指令：中枢金蝉脱壳】**\n\n此操作将拉取最新源码并强行覆盖司令部核心进程。\n\n⚠️ **风险提示**：\n升级期间司令部将短暂失联（约3-5秒）。完成后会自动发送捷报。\n\n**是否确定执行司令部自我升级？**'
+                    render_ui "$CHAT_ID" "$MSG_ID" "$WARNING_MSG" "$CONFIRM_BTNS"
                     ;;
 
                 "master_ota_execute")
@@ -938,11 +1071,7 @@ except ValueError:
                         send_msg "$CHAT_ID" "⛔ 安全拦截：非法特权执行环境或权限未开。"
                         continue
                     fi
-                    if [ -n "$MSG_ID" ]; then
-                        edit_msg "$CHAT_ID" "$MSG_ID" "⏳ 正在下载重构图纸，司令部即将进入静默重启..."
-                    else
-                        send_msg "$CHAT_ID" "⏳ 正在下载重构图纸，司令部即将进入静默重启..."
-                    fi
+                    render_msg "$CHAT_ID" "$MSG_ID" "⏳ 正在下载重构图纸，司令部即将进入静默重启..."
 
                     # [P1-008] Master OTA 完整性校验：先下载到临时文件计算 SHA256
                     MASTER_OTA_TMP="/tmp/install_master.sh"
@@ -950,16 +1079,12 @@ except ValueError:
                     curl -fsSL --connect-timeout 10 --retry 2 "${REPO_RAW_URL}/master/install_master.sh" -o "$MASTER_OTA_TMP" 2>/dev/null
                     if [ -s "$MASTER_OTA_TMP" ]; then
                         MASTER_OTA_HASH=$(sha256sum "$MASTER_OTA_TMP" | cut -d' ' -f1)
-                        send_msg "$CHAT_ID" "🔒 升级包指纹: \`${MASTER_OTA_HASH}\`" 2>/dev/null
+                        send_json_text "$CHAT_ID" "🔒 升级包指纹: \`${MASTER_OTA_HASH}\`" 2>/dev/null
                     fi
                     
                     # [OTA 防砖机制] 严格校验脚本语法完整性，防止传输中断导致司令部失联
                     if [ ! -s "$MASTER_OTA_TMP" ] || ! bash -n "$MASTER_OTA_TMP" >/dev/null 2>&1; then
-                        if [ -n "$MSG_ID" ]; then
-                            edit_msg "$CHAT_ID" "$MSG_ID" "❌ OTA 传输受损：脚本下载不完整，已触发防砖熔断，升级取消！"
-                        else
-                            send_msg "$CHAT_ID" "❌ OTA 传输受损：脚本下载不完整，已触发防砖熔断，升级取消！"
-                        fi
+                        render_msg "$CHAT_ID" "" "❌ OTA 传输受损：脚本下载不完整，已触发防砖熔断，升级取消！"
                         continue
                     fi
                     
@@ -978,10 +1103,10 @@ except ValueError:
 	                "all_reports")
 	                    NODE_DATA=$(db_exec "SELECT node_name, agent_ip, agent_port, IFNULL(cert_fp, '') FROM nodes WHERE chat_id='$CHAT_ID';")
 	                    if [ -z "$NODE_DATA" ]; then
-	                        send_msg "$CHAT_ID" "⚠️ 您名下暂无在线节点。"
+	                        render_msg "$CHAT_ID" "$MSG_ID" "⚠️ 您名下暂无已登记的节点。"
 	                    else
 	                        # [主控汇总] 并发拉取各节点数据，合成一条全局简报（单机详细战报仍可在节点控制台单独生成）
-	                        send_msg "$CHAT_ID" "📢 **正在收集全舰队数据，稍后汇总为一条简报...**"
+	                        render_msg "$CHAT_ID" "$MSG_ID" "📢 **正在收集全舰队数据，稍后汇总为一条简报...**"
 	                        ( send_fleet_summary "$CHAT_ID" "即时简报" ) &
                     fi
                     ;;
@@ -989,9 +1114,9 @@ except ValueError:
 	                "all_run")
 	                    NODE_DATA=$(db_exec "SELECT node_name, agent_ip, agent_port, IFNULL(cert_fp, '') FROM nodes WHERE chat_id='$CHAT_ID';")
 	                    if [ -z "$NODE_DATA" ]; then
-	                        send_msg "$CHAT_ID" "⚠️ 您名下暂无在线节点。"
+	                        render_msg "$CHAT_ID" "$MSG_ID" "⚠️ 您名下暂无已登记的节点。"
 	                    else
-	                        send_msg "$CHAT_ID" "📢 **司令部指令下达：正在唤醒所有哨兵执行系统维护...**"
+	                        render_msg "$CHAT_ID" "$MSG_ID" "📢 **司令部指令下达：正在唤醒所有哨兵执行系统维护...**"
 	                        echo "$NODE_DATA" | while IFS='|' read -r NNAME AIP APORT AFP; do
 	                            call_agent "$AIP" "$APORT" "/trigger_run" "" "$AFP" > /dev/null &
                             sleep 0.2  
@@ -1002,7 +1127,7 @@ except ValueError:
                 "/quality"|"/quality@"*)
                     TARGET_NODE=$(echo "$TEXT" | awk '{print $2}')
                     if [ -z "$TARGET_NODE" ]; then
-                        send_msg "$CHAT_ID" "⚠️ 请指定目标节点。例如: \`/quality HK-1\`%0A或通过雷达面板进行选择操作。"
+                        render_msg "$CHAT_ID" "$MSG_ID" $'⚠️ 请指定目标节点。例如: `/quality HK-1`\n或通过雷达面板进行选择操作。'
                     else
                         TARGET_NODE=$(echo "$TARGET_NODE" | tr -cd 'a-zA-Z0-9_.-')
                         CHAT_ID=$(echo "$CHAT_ID" | tr -cd '0-9-')
@@ -1013,19 +1138,19 @@ except ValueError:
 	                        AGENT_FP=$(echo "$AGENT_INFO" | cut -d'|' -f3)
 
 	                        if [ -n "$AGENT_IP" ] && [ -n "$AGENT_PORT" ]; then
-	                            send_msg "$CHAT_ID" "⏳ 正在向 \`$TARGET_NODE\` ($AGENT_IP) 下发 [quality] 指令，请稍候..."
+	                            render_msg "$CHAT_ID" "$MSG_ID" "⏳ 正在向 \`$TARGET_NODE\` ($AGENT_IP) 下发 [quality] 指令，请稍候..."
 	                            
 	                            RESPONSE=$(call_agent "$AGENT_IP" "$AGENT_PORT" "/trigger_quality" "" "$AGENT_FP")
                             
                             if [ "$RESPONSE" == "FAILED" ]; then
-                                send_msg "$CHAT_ID" "❌ 指令下发超时或失败！请检查节点公网 IP 或防火墙端口 ($AGENT_PORT) 是否放行。"
+                                render_msg "$CHAT_ID" "" "❌ 指令下发超时或失败！请检查节点公网 IP 或防火墙端口 ($AGENT_PORT) 是否放行。"
                             elif [[ "$RESPONSE" == *"403"* ]]; then
-                                send_msg "$CHAT_ID" "⚠️ **拒绝执行**：该节点未在本地开启此模块，请检查安装时的配置！"
+                                render_msg "$CHAT_ID" "" "⚠️ **拒绝执行**：该节点未在本地开启此模块，请检查安装时的配置！"
                             else
-                                send_msg "$CHAT_ID" "✅ 节点 \`$TARGET_NODE\` 回应: 🔍 深海声呐已投放！请等待异步战报回传。"
+                                render_msg "$CHAT_ID" "" "✅ 节点 \`$TARGET_NODE\` 回应: 🔍 深海声呐已投放！请等待异步战报回传。"
                             fi
                         else
-                            send_msg "$CHAT_ID" "❌ 数据库中未找到该节点的通讯地址。"
+                            render_msg "$CHAT_ID" "$MSG_ID" "❌ 数据库中未找到该节点的通讯地址。"
                         fi
                     fi
                     ;;
@@ -1033,7 +1158,7 @@ except ValueError:
                 "/trend"|"/trend@"*)
                     TARGET_NODE=$(echo "$TEXT" | awk '{print $2}')
                     if [ -z "$TARGET_NODE" ]; then
-                        send_msg "$CHAT_ID" "⚠️ 请指定目标节点。例如: \`/trend HK-1\`%0A或通过雷达面板进行选择操作。"
+                        render_msg "$CHAT_ID" "$MSG_ID" $'⚠️ 请指定目标节点。例如: `/trend HK-1`\n或通过雷达面板进行选择操作。'
                     else
                         TARGET_NODE=$(echo "$TARGET_NODE" | tr -cd 'a-zA-Z0-9_.-')
                         CHAT_ID=$(echo "$CHAT_ID" | tr -cd '0-9-')
@@ -1041,14 +1166,14 @@ except ValueError:
                         TREND_DATA=$(db_exec "SELECT datetime(check_time, 'localtime'), scam_score, goog_status, nf_status, gpt_status FROM ip_trend_log WHERE node_name='$TARGET_NODE' ORDER BY check_time DESC LIMIT 15;")
                         
                         if [ -z "$TREND_DATA" ]; then
-                            send_msg "$CHAT_ID" "⚠️ 节点 \`$TARGET_NODE\` 暂无历史体检档案。请先执行 /quality 投放声呐进行探测。"
+                            render_msg "$CHAT_ID" "$MSG_ID" "⚠️ 节点 \`$TARGET_NODE\` 暂无历史体检档案。请先执行 /quality 投放声呐进行探测。"
                         else
                             TARGET_ALIAS=$(db_exec "SELECT IFNULL(node_alias, node_name) FROM nodes WHERE chat_id='$CHAT_ID' AND node_name='$TARGET_NODE' LIMIT 1;")
                             [ -z "$TARGET_ALIAS" ] && TARGET_ALIAS="$TARGET_NODE"
 
-                            TEXT_RES="📈 *[${TARGET_ALIAS}] 历史态势感知 (近15次)*\n\n"
-                            TEXT_RES+="时间(本地)  | 风险 | 谷歌 | NF | GPT\n"
-                            TEXT_RES+="-----------------------------------------\n"
+                            TEXT_RES="📈 *[${TARGET_ALIAS}] 历史态势感知 (近15次)*"$'\n\n'
+                            TEXT_RES+="时间(本地)  | 风险 | 谷歌 | NF | GPT"$'\n'
+                            TEXT_RES+="-----------------------------------------"$'\n'
                             
                             while IFS='|' read -r c_time score goog nf gpt; do
                                 [ -z "$score" ] && score="0"
@@ -1063,12 +1188,12 @@ except ValueError:
                                 else SCORE_EMJ="🔴"
                                 fi
                                 
-                                TEXT_RES+="\`${short_time}\` | ${SCORE_EMJ}\`${score}\` | \`${goog}\` | \`${nf}\` | \`${gpt}\`\n"
+                                TEXT_RES+="\`${short_time}\` | ${SCORE_EMJ}\`${score}\` | \`${goog}\` | \`${nf}\` | \`${gpt}\`"$'\n'
                             done <<< "$TREND_DATA"
-                            TEXT_RES+="\n_💡 提示：🔴风险分 >60 极易触发网页验证码拦截；谷歌显示 CN 即为高危送中。_"
+                            TEXT_RES+=$'\n'"_💡 提示：🔴风险分 >60 极易触发网页验证码拦截；谷歌显示 CN 即为高危送中。_"
                             
                             BTNS="[[{\"text\":\"⚙️ 调出该节点控制台\",\"callback_data\":\"manage:$TARGET_NODE\"}]]"
-                            send_ui "$CHAT_ID" "$TEXT_RES" "$BTNS"
+                            render_ui "$CHAT_ID" "$MSG_ID" "$TEXT_RES" "$BTNS"
                         fi
                     fi
                     ;;
@@ -1076,16 +1201,16 @@ except ValueError:
                 "list_nodes")
                     REGION_DATA=$(db_exec "SELECT region, COUNT(*) FROM nodes WHERE chat_id='$CHAT_ID' GROUP BY region;")
                     if [ -z "$REGION_DATA" ]; then
-                        send_msg "$CHAT_ID" "⚠️ 您名下暂无在线节点，请先在边缘机执行部署。"
+                        render_msg "$CHAT_ID" "$MSG_ID" "⚠️ 您名下暂无已登记的节点，请先在边缘机执行部署。"
                     else
                         BTNS="["
                         while IFS='|' read -r REGION_NAME NODE_COUNT; do
                             [ -z "$REGION_NAME" ] && REGION_NAME="UNKNOWN"
                         FLAG=$(get_flag "$REGION_NAME")
-                        BTNS="$BTNS[{\"text\":\"$FLAG $REGION_NAME ($NODE_COUNT 台)\",\"callback_data\":\"region:$REGION_NAME\"}],"
+                        BTNS="$BTNS[{\"text\":\"$FLAG $REGION_NAME ($NODE_COUNT 台已登记)\",\"callback_data\":\"region:$REGION_NAME\"}],"
                         done <<< "$REGION_DATA"
                         BTNS="$BTNS[{\"text\":\"🏠 回到司令部\",\"callback_data\":\"/start\"}]]"
-                        send_ui "$CHAT_ID" "🌍 **全视界战略雷达**\n已为您聚合当前舰队的部署大区，请选择要检阅的战区：" "$BTNS"
+                        render_ui "$CHAT_ID" "$MSG_ID" $'🌍 **全视界战略雷达**\n已为您聚合当前舰队的部署大区，请选择要检阅的战区：' "$BTNS"
                     fi
                     ;;
 
@@ -1095,14 +1220,15 @@ except ValueError:
                     
                     NODE_LIST=$(db_exec "SELECT node_name, IFNULL(node_alias, node_name) FROM nodes WHERE chat_id='$CHAT_ID' AND region='$TARGET_REGION';")
                     if [ -z "$NODE_LIST" ]; then
-                        send_msg "$CHAT_ID" "⚠️ 该战区下暂无可用节点。"
+                        render_msg "$CHAT_ID" "$MSG_ID" "⚠️ 该战区下暂无已登记的节点。"
                     else
                         BTNS="["
                         COL=0
                         ROW_STR="["
                         while IFS='|' read -r N_NAME N_ALIAS; do
                             [ -z "$N_NAME" ] && continue
-                            ROW_STR="$ROW_STR{\"text\":\"🖥️ $N_ALIAS\",\"callback_data\":\"manage:$N_NAME\"},"
+                            SAFE_ALIAS=$(printf '%s' "$N_ALIAS" | tr -d '"\\')
+                            ROW_STR="$ROW_STR{\"text\":\"🖥️ $SAFE_ALIAS\",\"callback_data\":\"manage:$N_NAME\"},"
                             COL=$((COL+1))
                             if [ $COL -eq 2 ]; then
                                 ROW_STR="${ROW_STR%,}]"
@@ -1116,7 +1242,7 @@ except ValueError:
                             BTNS="$BTNS$ROW_STR,"
                         fi
                         BTNS="$BTNS[{\"text\":\"⬅️ 返回战区地图\",\"callback_data\":\"list_nodes\"}, {\"text\":\"🏠 回到司令部\",\"callback_data\":\"/start\"}]]"
-                        send_ui "$CHAT_ID" "📍 **[$TARGET_REGION] 战区哨兵矩阵**\n请锁定要执行战术动作的具体目标：" "$BTNS"
+                        render_ui "$CHAT_ID" "$MSG_ID" "📍 **[$TARGET_REGION] 战区哨兵矩阵**"$'\n'"请锁定要执行战术动作的具体目标：" "$BTNS"
                     fi
                     ;;
 
@@ -1145,27 +1271,19 @@ except ValueError:
                     fi
                     
                     # 变更 callback_data 由 del 变为 del_confirm
-BTN_DANGER="[{\"text\":\"🗑️ 从中枢销毁该档案\",\"callback_data\":\"del_confirm:$TARGET_NODE\"}, {\"text\":\"⬅️ 返回战区列表\",\"callback_data\":\"list_nodes\"}]"
+                    BTN_DANGER="[{\"text\":\"🗑️ 从中枢销毁该档案\",\"callback_data\":\"del_confirm:$TARGET_NODE\"}, {\"text\":\"⬅️ 返回战区列表\",\"callback_data\":\"list_nodes\"}]"
 
                     BTNS="[$BTN_ACTION, $BTN_TOGGLE, $(ipmode_button_row "$TARGET_NODE"), $BTN_CONFIG, $BTN_DANGER]"
-                    TEXT_MSG="⚙️ **目标锁定**: \`$TARGET_ALIAS\`\n(底层标识: \`$TARGET_NODE\`)\n🌐 IP 坐标: \`$A_IP\`\n🕒 最后通讯: \`$LAST_SEEN\`\n\n请下达精确控制指令："
+                    TEXT_MSG="⚙️ **目标锁定**: \`$TARGET_ALIAS\`"$'\n'"(底层标识: \`$TARGET_NODE\`)"$'\n'"🌐 IP 坐标: \`$A_IP\`"$'\n'"🕒 档案登记时间: \`$LAST_SEEN\`"$'\n\n'"请下达精确控制指令："
 
-                    if [ -n "$MSG_ID" ]; then
-                        edit_ui "$CHAT_ID" "$MSG_ID" "$TEXT_MSG" "$BTNS"
-                    else
-                        send_ui "$CHAT_ID" "$TEXT_MSG" "$BTNS"
-                    fi
+                    render_ui "$CHAT_ID" "$MSG_ID" "$TEXT_MSG" "$BTNS"
                     ;;
 
                 ipmode_menu:*)
                     TARGET_NODE=$(echo "${TEXT#*:}" | tr -cd 'a-zA-Z0-9_.-')
                     BTNS="[[{\"text\":\"IPv4\",\"callback_data\":\"ipmode:$TARGET_NODE:4\"}, {\"text\":\"IPv6\",\"callback_data\":\"ipmode:$TARGET_NODE:6\"}, {\"text\":\"双栈轮流\",\"callback_data\":\"ipmode:$TARGET_NODE:dual\"}], [{\"text\":\"⬅️ 返回节点控制台\",\"callback_data\":\"manage:$TARGET_NODE\"}]]"
-                    TEXT_MSG="🌐 **选择养护的出口 IP**: \`$TARGET_NODE\`\n\n• IPv4 / IPv6：只养护该地址\n• 双栈轮流：每轮巡逻交替养护 v4 与 v6（总请求量不变）\n\nGoogle 对 v4 与 v6 分别定位：代理访问 Google 走哪个地址族，就要养护哪个。节点会自动探测出口，拒绝 WARP / 隧道等虚拟网卡。"
-                    if [ -n "$MSG_ID" ]; then
-                        edit_ui "$CHAT_ID" "$MSG_ID" "$TEXT_MSG" "$BTNS"
-                    else
-                        send_ui "$CHAT_ID" "$TEXT_MSG" "$BTNS"
-                    fi
+                    TEXT_MSG="🌐 **选择养护的出口 IP**: \`$TARGET_NODE\`"$'\n\n'"• IPv4 / IPv6：只养护该地址"$'\n'"• 双栈轮流：每轮巡逻交替养护 v4 与 v6（总请求量不变）"$'\n\n'"Google 对 v4 与 v6 分别定位：代理访问 Google 走哪个地址族，就要养护哪个。节点会自动探测出口，拒绝 WARP / 隧道等虚拟网卡。"
+                    render_ui "$CHAT_ID" "$MSG_ID" "$TEXT_MSG" "$BTNS"
                     ;;
 
                 ipmode:*)
@@ -1173,24 +1291,25 @@ BTN_DANGER="[{\"text\":\"🗑️ 从中枢销毁该档案\",\"callback_data\":\"
                     TARGET_NODE=$(echo "$TARGET_NODE" | tr -cd 'a-zA-Z0-9_.-')
                     case "$TARGET_MODE" in
                         4|6|dual) ;;
-                        *) send_msg "$CHAT_ID" "⛔ 无效的养护模式。"; continue ;;
+                        *) render_msg "$CHAT_ID" "$MSG_ID" "⛔ 无效的养护模式。"; continue ;;
                     esac
                     AGENT_INFO=$(db_exec "SELECT agent_ip, agent_port, IFNULL(cert_fp, '') FROM nodes WHERE chat_id='$CHAT_ID' AND node_name='$TARGET_NODE' LIMIT 1;")
                     AGENT_IP=$(echo "$AGENT_INFO" | cut -d'|' -f1)
                     AGENT_PORT=$(echo "$AGENT_INFO" | cut -d'|' -f2)
                     AGENT_FP=$(echo "$AGENT_INFO" | cut -d'|' -f3)
                     if [ -z "$AGENT_IP" ] || [ -z "$AGENT_PORT" ]; then
-                        send_msg "$CHAT_ID" "❌ 数据库中未找到该节点的通讯地址。"
+                        render_msg "$CHAT_ID" "$MSG_ID" "❌ 数据库中未找到该节点的通讯地址。"
                         continue
                     fi
-                    [ -n "$MSG_ID" ] && edit_msg "$CHAT_ID" "$MSG_ID" "⏳ 正在让 \`$TARGET_NODE\` 探测出口并切换养护模式..."
+                    render_msg "$CHAT_ID" "$MSG_ID" "⏳ 正在让 \`$TARGET_NODE\` 探测出口并切换养护模式..."
                     RESPONSE=$(call_agent "$AGENT_IP" "$AGENT_PORT" "/trigger_ipmode" "&mode=${TARGET_MODE}" "$AGENT_FP")
-                    # 回执会拼进 JSON 字符串，剔除引号、反斜杠、反引号
-                    RESP_CLEAN=$(printf '%s' "$RESPONSE" | head -n 1 | tr -d '"\\`')
+                    # 剔除反引号避免破坏 Markdown 行内代码；JSON 转义由 jq -cn 全权负责
+                    RESP_CLEAN=$(printf '%s' "$RESPONSE" | head -n 1 | tr -d '`')
                     if [[ "$RESPONSE" == *"Action Accepted"* ]]; then
                         db_exec "UPDATE nodes SET maint_family='$TARGET_MODE' WHERE chat_id='$CHAT_ID' AND node_name='$TARGET_NODE';"
-                        DETECTED=$(printf '%s' "${RESP_CLEAN#*; }" | sed 's/; /\\n/g')
-                        RESULT="✅ **养护模式已切换**: \`$TARGET_NODE\` → $( [ "$TARGET_MODE" = "dual" ] && echo "双栈轮流" || echo "IPv$TARGET_MODE" )\n\n探测到的出口:\n${DETECTED}\n\n下一轮巡逻起生效。"
+                        DETECTED="${RESP_CLEAN#*; }"
+                        DETECTED="${DETECTED//; /$'\n'}"
+                        RESULT="✅ **养护模式已切换**: \`$TARGET_NODE\` → $( [ "$TARGET_MODE" = "dual" ] && echo "双栈轮流" || echo "IPv$TARGET_MODE" )"$'\n\n'"探测到的出口:"$'\n'"${DETECTED}"$'\n\n'"下一轮巡逻起生效。"
                     elif [[ "$RESPONSE" == *"400 Bad Request"* ]]; then
                         RESULT="❌ **切换被节点拒绝**: ${RESP_CLEAN#400 Bad Request: }"
                     elif [ "$RESPONSE" == "FAILED" ]; then
@@ -1199,11 +1318,7 @@ BTN_DANGER="[{\"text\":\"🗑️ 从中枢销毁该档案\",\"callback_data\":\"
                         RESULT="⚠️ 回执异常：\`${RESP_CLEAN:0:80}\`"
                     fi
                     BTNS="[[{\"text\":\"⬅️ 返回节点控制台\",\"callback_data\":\"manage:$TARGET_NODE\"}]]"
-                    if [ -n "$MSG_ID" ]; then
-                        edit_ui "$CHAT_ID" "$MSG_ID" "$RESULT" "$BTNS"
-                    else
-                        send_ui "$CHAT_ID" "$RESULT" "$BTNS"
-                    fi
+                    render_ui "$CHAT_ID" "" "$RESULT" "$BTNS"
                     ;;
 
                 toggle:*)
@@ -1212,7 +1327,7 @@ BTN_DANGER="[{\"text\":\"🗑️ 从中枢销毁该档案\",\"callback_data\":\"
                     
                     # [安全漏洞 #105 修复] 强制白名单校验防 SQL 注入（含 TARGET_NODE 字符集与严格 true|false）
                     if [[ ! "$MOD_NAME" =~ ^(google|trust)$ ]] || [[ ! "$TARGET_STATE" =~ ^(true|false)$ ]] || [[ ! "$TARGET_NODE" =~ ^[a-zA-Z0-9_.-]+$ ]]; then
-                        send_msg "$CHAT_ID" "⛔ 安全拦截：控制参数不合法！"
+                        render_msg "$CHAT_ID" "$MSG_ID" "⛔ 安全拦截：控制参数不合法！"
                         continue
                     fi
 
@@ -1231,12 +1346,6 @@ BTN_DANGER="[{\"text\":\"🗑️ 从中枢销毁该档案\",\"callback_data\":\"
                         
                         if [[ "$RESPONSE" == *"Action Accepted"* ]]; then
                             db_exec "UPDATE nodes SET enable_${MOD_NAME}='$TARGET_STATE' WHERE chat_id='$CHAT_ID' AND node_name='$TARGET_NODE';"
-                            
-                            TOGGLE_INFO=$(db_exec "SELECT enable_google, enable_trust FROM nodes WHERE chat_id='$CHAT_ID' AND node_name='$TARGET_NODE' LIMIT 1;")
-                            ST_GOOGLE=$(echo "$TOGGLE_INFO" | cut -d'|' -f1)
-                            ST_TRUST=$(echo "$TOGGLE_INFO" | cut -d'|' -f2)
-                            [ "$ST_GOOGLE" == "true" ] && BTN_G="🔴 停用 Google 纠偏" && ACT_G="false" || { BTN_G="🟢 启用 Google 纠偏"; ACT_G="true"; }
-                            [ "$ST_TRUST" == "true" ] && BTN_T="🔴 停用信用净化" && ACT_T="false" || { BTN_T="🟢 启用信用净化"; ACT_T="true"; }
                             
                             TOGGLE_INFO=$(db_exec "SELECT enable_google, enable_trust, enable_ota, agent_ip, IFNULL(last_seen, '未知') FROM nodes WHERE chat_id='$CHAT_ID' AND node_name='$TARGET_NODE' LIMIT 1;")
                             ST_GOOGLE=$(echo "$TOGGLE_INFO" | cut -d'|' -f1)
@@ -1261,10 +1370,10 @@ BTN_DANGER="[{\"text\":\"🗑️ 从中枢销毁该档案\",\"callback_data\":\"
                             BTNS="[$BTN_ACTION, $BTN_TOGGLE, $(ipmode_button_row "$TARGET_NODE"), $BTN_CONFIG, $BTN_DANGER]"
                             TARGET_ALIAS=$(db_exec "SELECT IFNULL(node_alias, node_name) FROM nodes WHERE chat_id='$CHAT_ID' AND node_name='$TARGET_NODE' LIMIT 1;")
                             
-                            TEXT_MSG="⚙️ **目标锁定**: \`$TARGET_ALIAS\`\n(底层标识: \`$TARGET_NODE\`)\n🌐 IP 坐标: \`$A_IP\`\n🕒 最后通讯: \`$LAST_SEEN\`\n\n✅ **执行成功**: 模块 [$MOD_NAME] 状态已切换为 $TARGET_STATE！"
-                            edit_ui "$CHAT_ID" "$MSG_ID" "$TEXT_MSG" "$BTNS"
+                            TEXT_MSG="⚙️ **目标锁定**: \`$TARGET_ALIAS\`"$'\n'"(底层标识: \`$TARGET_NODE\`)"$'\n'"🌐 IP 坐标: \`$A_IP\`"$'\n'"🕒 档案登记时间: \`$LAST_SEEN\`"$'\n\n'"✅ **执行成功**: 模块 [$MOD_NAME] 状态已切换为 $TARGET_STATE！"
+                            render_ui "$CHAT_ID" "$MSG_ID" "$TEXT_MSG" "$BTNS"
                         else
-                            send_msg "$CHAT_ID" "❌ 指令下发失败，安全策略禁止降级重试。"
+                            render_msg "$CHAT_ID" "$MSG_ID" "❌ 指令下发失败，安全策略禁止降级重试。"
                         fi
                     fi
                     ;;
@@ -1275,13 +1384,9 @@ BTN_DANGER="[{\"text\":\"🗑️ 从中枢销毁该档案\",\"callback_data\":\"
                     [ -z "$TARGET_ALIAS" ] && TARGET_ALIAS="$TARGET_NODE"
                     
                     CONFIRM_BTNS="[[{\"text\":\"🚨 确定永久销毁该档案\",\"callback_data\":\"del_execute:$TARGET_NODE\"}], [{\"text\":\"取消操作\",\"callback_data\":\"manage:$TARGET_NODE\"}]]"
-                    WARNING_MSG="☢️ **【高危操作：销毁节点档案】**\n\n您即将从司令部彻底抹除节点 \`$TARGET_ALIAS\` 的追踪数据。\n\n⚠️ **风险提示**：\n1. 中枢数据库将永久丢失该节点的存活记录与 IP 污染体检趋势历史。\n2. 若边缘节点的 Agent 进程仍在运行，其下一次发送探测报告时将因未注册被司令部抛弃。\n\n**是否确定执行销毁动作？**"
+                    WARNING_MSG="☢️ **【高危操作：销毁节点档案】**"$'\n\n'"您即将从司令部彻底抹除节点 \`$TARGET_ALIAS\` 的追踪数据。"$'\n\n'"⚠️ **风险提示**："$'\n'"1. 中枢数据库将永久丢失该节点的存活记录与 IP 污染体检趋势历史。"$'\n'"2. 若边缘节点的 Agent 进程仍在运行，其下一次发送探测报告时将因未注册被司令部抛弃。"$'\n\n'"**是否确定执行销毁动作？**"
                     
-                    if [ -n "$MSG_ID" ]; then
-                        edit_ui "$CHAT_ID" "$MSG_ID" "$WARNING_MSG" "$CONFIRM_BTNS"
-                    else
-                        send_ui "$CHAT_ID" "$WARNING_MSG" "$CONFIRM_BTNS"
-                    fi
+                    render_ui "$CHAT_ID" "$MSG_ID" "$WARNING_MSG" "$CONFIRM_BTNS"
                     ;;
 
                 del_execute:*)
@@ -1295,43 +1400,44 @@ BTN_DANGER="[{\"text\":\"🗑️ 从中枢销毁该档案\",\"callback_data\":\"
                         db_exec "DELETE FROM nodes WHERE chat_id='$CHAT_ID' AND node_name='$TARGET_NODE';"
                         db_exec "DELETE FROM ip_trend_log WHERE node_name='$TARGET_NODE';"
                         
-                        # 销毁成功后，动态编辑当前面板以防点击残留，并发送捷报
-                        if [ -n "$MSG_ID" ]; then
-                            edit_msg "$CHAT_ID" "$MSG_ID" "🗑️ 节点 \`$TARGET_NODE\` 的档案及污染趋势历史已被强行抹除。"
-                        else
-                            send_msg "$CHAT_ID" "🗑️ 节点 \`$TARGET_NODE\` 的档案及历史污染趋势已从司令部彻底销毁！"
+                        # 清理旧确认面板并保留永久销毁回执，随后在最底部重绘刷新后的雷达面板
+                        clear_ui_message "$CHAT_ID" "$MSG_ID"
+                        DEL_UI_FILE=$(last_ui_file "$CHAT_ID") || DEL_UI_FILE=""
+                        if [ -n "$DEL_UI_FILE" ] && [ -f "$DEL_UI_FILE" ]; then
+                            DEL_PREV_UI=$(cat "$DEL_UI_FILE" 2>/dev/null | tr -cd '0-9')
+                            [ -n "$DEL_PREV_UI" ] && [ "$DEL_PREV_UI" != "$MSG_ID" ] && clear_ui_message "$CHAT_ID" "$DEL_PREV_UI"
+                            rm -f "$DEL_UI_FILE"
                         fi
+                        send_json_text "$CHAT_ID" "🗑️ 节点 \`$TARGET_NODE\` 的档案及历史污染趋势已从司令部彻底销毁！"
                     else
-                        if [ -n "$MSG_ID" ]; then
-                            edit_msg "$CHAT_ID" "$MSG_ID" "⛔ **安全拦截**：销毁失败。目标节点不存在或您无权越权操作！"
-                        else
-                            send_msg "$CHAT_ID" "⛔ **安全拦截**：销毁失败。目标节点不存在或您无权越权操作！"
-                        fi
+                        render_msg "$CHAT_ID" "$MSG_ID" "⛔ **安全拦截**：销毁失败。目标节点不存在或您无权越权操作！"
                         continue
                     fi
                     
                     # 销毁后重新加载战区级雷达矩阵
                     REGION_DATA=$(db_exec "SELECT region, COUNT(*) FROM nodes WHERE chat_id='$CHAT_ID' GROUP BY region;")
                     if [ -z "$REGION_DATA" ]; then
-                        send_msg "$CHAT_ID" "⚠️ 当前司令部已无任何节点挂载。"
+                        send_json_text "$CHAT_ID" "⚠️ 当前司令部已无任何节点挂载。"
                     else
                         BTNS="["
                         while IFS='|' read -r REGION_NAME NODE_COUNT; do
                             [ -z "$REGION_NAME" ] && REGION_NAME="UNKNOWN"
                             FLAG=$(get_flag "$REGION_NAME")
-                            BTNS="$BTNS[{\"text\":\"$FLAG $REGION_NAME ($NODE_COUNT 台)\",\"callback_data\":\"region:$REGION_NAME\"}],"
+                            BTNS="$BTNS[{\"text\":\"$FLAG $REGION_NAME ($NODE_COUNT 台已登记)\",\"callback_data\":\"region:$REGION_NAME\"}],"
                         done <<< "$REGION_DATA"
                         BTNS="$BTNS[{\"text\":\"🏠 回到司令部\",\"callback_data\":\"/start\"}]]"
-                        send_ui "$CHAT_ID" "🌍 刷新后的全视界雷达：" "$BTNS"
+                        render_ui "$CHAT_ID" "" "🌍 刷新后的全视界雷达：" "$BTNS"
                     fi
                     ;;
 
                 rename:*)
                     TARGET_NODE=$(echo "${TEXT#*:}" | tr -cd 'a-zA-Z0-9_.-')
                     CHAT_ID=$(echo "$CHAT_ID" | tr -cd '0-9-')
-                    curl -s -X POST "https://api.telegram.org/bot${TG_TOKEN}/sendMessage" \
-                        -H "Content-Type: application/json" \
-                        -d "{\"chat_id\":\"$CHAT_ID\",\"text\":\"✏️ 请回复本消息以重命名节点:\n\`$TARGET_NODE\`\n(仅限中英文、数字，最长20字符)\",\"parse_mode\":\"Markdown\",\"reply_markup\":{\"force_reply\":true}}" > /dev/null
+                    clear_ui_message "$CHAT_ID" "$MSG_ID"
+                    RENAME_PROMPT=$(jq -cn --arg cid "$CHAT_ID" --arg txt "✏️ 请回复本消息以重命名节点:"$'\n'"\`${TARGET_NODE}\`"$'\n'"(仅限中英文、数字，最长20字符)" \
+                        '{chat_id: $cid, text: $txt, parse_mode: "Markdown", reply_markup: {force_reply: true}}')
+                    curl -s --connect-timeout 5 -m 10 -X POST "https://api.telegram.org/bot${TG_TOKEN}/sendMessage" \
+                        -H "Content-Type: application/json" -d "$RENAME_PROMPT" > /dev/null
                     ;;
 
                 do_rename:*)
@@ -1344,29 +1450,29 @@ BTN_DANGER="[{\"text\":\"🗑️ 从中枢销毁该档案\",\"callback_data\":\"
 		                    AGENT_FP=$(echo "$AGENT_INFO" | cut -d'|' -f3)
 
 		                    if [ -n "$AGENT_IP" ] && [ -n "$AGENT_PORT" ]; then
-		                        send_msg "$CHAT_ID" "⏳ 正在向 \`$TARGET_NODE\` 下发重命名指令，正在建立加密隧道..."
+		                        render_msg "$CHAT_ID" "$MSG_ID" "⏳ 正在向 \`$TARGET_NODE\` 下发重命名指令，正在建立加密隧道..."
 
 		                        # [防线穿越] 借由 Base64 编码对下发特征进行混淆与防篡改护甲加持
 		                        ALIAS_B64=$(echo -n "$NEW_ALIAS" | base64 | tr -d '\n' | tr '+/' '-_')
 		                        RESPONSE=$(call_agent "$AGENT_IP" "$AGENT_PORT" "/trigger_rename" "&b64=${ALIAS_B64}" "$AGENT_FP")
                         
                         if [ "$RESPONSE" == "FAILED" ]; then
-                            send_msg "$CHAT_ID" "❌ 指令下发超时！为防范劫持风险，已终止请求。"
+                            render_msg "$CHAT_ID" "" "❌ 指令下发超时！为防范劫持风险，已终止请求。"
                         elif [[ "$RESPONSE" == *"Action Accepted"* ]]; then
                             db_exec "UPDATE nodes SET node_alias='$NEW_ALIAS' WHERE chat_id='$CHAT_ID' AND node_name='$TARGET_NODE';"
-                            send_msg "$CHAT_ID" "✅ 通讯成功！节点别名已下发: \`$NEW_ALIAS\`%0A*(司令部档案已自动刷新，雷达面板已同步)*"
+                            render_msg "$CHAT_ID" "" "✅ 通讯成功！节点别名已下发: \`$NEW_ALIAS\`"$'\n'"*(司令部档案已自动刷新，雷达面板已同步)*"
                         else
-                            send_msg "$CHAT_ID" "⚠️ 节点拒绝了请求，请确保 Agent 已更新至 v3.5.2%0A(回传信息: \`${RESPONSE}\`)"
+                            render_msg "$CHAT_ID" "" "⚠️ 节点拒绝了请求，请确保 Agent 已更新至 v3.5.2"$'\n'"(回传信息: \`${RESPONSE}\`)"
                         fi
                     else
-                        send_msg "$CHAT_ID" "❌ 数据库中未找到该节点的通讯地址。"
+                        render_msg "$CHAT_ID" "$MSG_ID" "❌ 数据库中未找到该节点的通讯地址。"
                     fi
                     ;;
 
                 ota_confirm:*)
                     TARGET_NODE=$(echo "${TEXT#*:}" | tr -cd 'a-zA-Z0-9_.-')
                     CONFIRM_BTNS="[[{\"text\":\"🚨 确认执行远程升级\",\"callback_data\":\"ota_execute:$TARGET_NODE\"}], [{\"text\":\"取消\",\"callback_data\":\"manage:$TARGET_NODE\"}]]"
-                    send_ui "$CHAT_ID" "☢️ **操作确认**：即将向 \`$TARGET_NODE\` 下发 OTA 热更新指令。\n节点更新完成后会自动发送包含新版本号的注册回执，确定执行？" "$CONFIRM_BTNS"
+                    render_ui "$CHAT_ID" "$MSG_ID" "☢️ **操作确认**：即将向 \`$TARGET_NODE\` 下发 OTA 热更新指令。"$'\n'"节点更新完成后会自动发送包含新版本号的注册回执，确定执行？" "$CONFIRM_BTNS"
                     ;;
 
 		                ota_execute:*)
@@ -1382,18 +1488,10 @@ BTN_DANGER="[{\"text\":\"🗑️ 从中枢销毁该档案\",\"callback_data\":\"
 	
 		                    # [安全] 哈希为必填项：拿不到升级包哈希即中止，绝不下发无校验的 OTA
 		                    if [ -z "$OTA_VERIFY_HASH" ]; then
-		                        if [ -n "$MSG_ID" ]; then
-		                            edit_msg "$CHAT_ID" "$MSG_ID" "❌ **OTA 已取消**：司令部无法从仓库拉取升级包 (core/install.sh) 计算完整性哈希。%0A🔒 为防止节点在无校验状态下执行升级，本次指令未下发，请检查 Master 网络后重试。"
-		                        else
-		                            send_msg "$CHAT_ID" "❌ **OTA 已取消**：司令部无法从仓库拉取升级包 (core/install.sh) 计算完整性哈希。%0A🔒 为防止节点在无校验状态下执行升级，本次指令未下发，请检查 Master 网络后重试。"
-		                        fi
+		                        render_msg "$CHAT_ID" "$MSG_ID" $'❌ **OTA 已取消**：司令部无法从仓库拉取升级包 (core/install.sh) 计算完整性哈希。\n🔒 为防止节点在无校验状态下执行升级，本次指令未下发，请检查 Master 网络后重试。'
 		                    # [修正点] 必须保留这层外壳判断
 		                    elif [ -n "$AGENT_IP" ] && [ -n "$AGENT_PORT" ]; then
-		                        if [ -n "$MSG_ID" ]; then
-		                            edit_msg "$CHAT_ID" "$MSG_ID" "⏳ 正在向 \`$TARGET_NODE\` 发送 OTA 触发报文..."
-		                        else
-		                            send_msg "$CHAT_ID" "⏳ 正在向 \`$TARGET_NODE\` 发送 OTA 触发报文..."
-		                        fi
+		                        render_msg "$CHAT_ID" "$MSG_ID" "⏳ 正在向 \`$TARGET_NODE\` 发送 OTA 触发报文..."
 		                        
 		                        RESPONSE=$(call_agent "$AGENT_IP" "$AGENT_PORT" "/trigger_ota" "$OTA_SUFFIX" "$AGENT_FP")
 	                        
@@ -1412,13 +1510,9 @@ BTN_DANGER="[{\"text\":\"🗑️ 从中枢销毁该档案\",\"callback_data\":\"
 	                            TEXT_RES="⚠️ OTA 回执异常，节点响应：\`${RESPONSE}\`"
 	                        fi
 	                        
-	                        if [ -n "$MSG_ID" ]; then
-	                            edit_msg "$CHAT_ID" "$MSG_ID" "$TEXT_RES"
-	                        else
-	                            send_msg "$CHAT_ID" "$TEXT_RES"
-	                        fi
+	                        render_msg "$CHAT_ID" "" "$TEXT_RES"
 	                    else
-	                        send_msg "$CHAT_ID" "❌ 数据库中未找到该节点的通讯地址。"
+	                        render_msg "$CHAT_ID" "$MSG_ID" "❌ 数据库中未找到该节点的通讯地址。"
 	                    fi
 	                    ;;
 
@@ -1434,11 +1528,7 @@ BTN_DANGER="[{\"text\":\"🗑️ 从中枢销毁该档案\",\"callback_data\":\"
 
 	                    # [修正点] 必须保留这层外壳判断
 	                    if [ -n "$AGENT_IP" ] && [ -n "$AGENT_PORT" ]; then
-	                        if [ -n "$MSG_ID" ]; then
-	                            edit_msg "$CHAT_ID" "$MSG_ID" "⏳ 正在向 \`$TARGET_NODE\` ($AGENT_IP) 下发 [$ACTION_TYPE] 指令，请稍候..."
-	                        else
-	                            send_msg "$CHAT_ID" "⏳ 正在向 \`$TARGET_NODE\` ($AGENT_IP) 下发 [$ACTION_TYPE] 指令，请稍候..."
-	                        fi
+	                        render_msg "$CHAT_ID" "$MSG_ID" "⏳ 正在向 \`$TARGET_NODE\` ($AGENT_IP) 下发 [$ACTION_TYPE] 指令，请稍候..."
 	                        
 	                        RESPONSE=$(call_agent "$AGENT_IP" "$AGENT_PORT" "/trigger_${ACTION_TYPE}" "" "$AGENT_FP")
                         
@@ -1460,13 +1550,9 @@ BTN_DANGER="[{\"text\":\"🗑️ 从中枢销毁该档案\",\"callback_data\":\"
                             fi
                         fi
                         
-                        if [ -n "$MSG_ID" ]; then
-                            edit_msg "$CHAT_ID" "$MSG_ID" "$TEXT_RES"
-                        else
-                            send_msg "$CHAT_ID" "$TEXT_RES"
-                        fi
+                        render_msg "$CHAT_ID" "" "$TEXT_RES"
                     else
-                        send_msg "$CHAT_ID" "❌ 数据库中未找到该节点的通讯地址。"
+                        render_msg "$CHAT_ID" "$MSG_ID" "❌ 数据库中未找到该节点的通讯地址。"
                     fi
                     ;;
 
@@ -1484,9 +1570,9 @@ BTN_DANGER="[{\"text\":\"🗑️ 从中枢销毁该档案\",\"callback_data\":\"
                         TARGET_ALIAS=$(db_exec "SELECT IFNULL(node_alias, node_name) FROM nodes WHERE chat_id='$CHAT_ID' AND node_name='$TARGET_NODE' LIMIT 1;")
                         [ -z "$TARGET_ALIAS" ] && TARGET_ALIAS="$TARGET_NODE"
 
-                        TEXT_RES="📈 *[${TARGET_ALIAS}] 历史态势感知 (近15次)*\n\n"
-                        TEXT_RES+="时间(本地)  | 风险 | 谷歌 | NF | GPT\n"
-                        TEXT_RES+="-----------------------------------------\n"
+                        TEXT_RES="📈 *[${TARGET_ALIAS}] 历史态势感知 (近15次)*"$'\n\n'
+                        TEXT_RES+="时间(本地)  | 风险 | 谷歌 | NF | GPT"$'\n'
+                        TEXT_RES+="-----------------------------------------"$'\n'
                         
                         while IFS='|' read -r c_time score goog nf gpt; do
                             [ -z "$score" ] && score="0"
@@ -1501,18 +1587,13 @@ BTN_DANGER="[{\"text\":\"🗑️ 从中枢销毁该档案\",\"callback_data\":\"
                             else SCORE_EMJ="🔴"
                             fi
                             
-                            TEXT_RES+="\`${short_time}\` | ${SCORE_EMJ}\`${score}\` | \`${goog}\` | \`${nf}\` | \`${gpt}\`\n"
+                            TEXT_RES+="\`${short_time}\` | ${SCORE_EMJ}\`${score}\` | \`${goog}\` | \`${nf}\` | \`${gpt}\`"$'\n'
                         done <<< "$TREND_DATA"
-                        TEXT_RES+="\n_💡 提示：🔴风险分 >60 极易触发网页验证码拦截；谷歌显示 CN 即为高危送中。_"
+                        TEXT_RES+=$'\n'"_💡 提示：🔴风险分 >60 极易触发网页验证码拦截；谷歌显示 CN 即为高危送中。_"
                     fi
                     
                     BTNS="[[{\"text\":\"⚙️ 调出该节点控制台\",\"callback_data\":\"manage:$TARGET_NODE\"}]]"
-                    
-                    if [ -n "$MSG_ID" ]; then
-                        edit_ui "$CHAT_ID" "$MSG_ID" "$TEXT_RES" "$BTNS"
-                    else
-                        send_ui "$CHAT_ID" "$TEXT_RES" "$BTNS"
-                    fi
+                    render_ui "$CHAT_ID" "$MSG_ID" "$TEXT_RES" "$BTNS"
                     ;;
                     
             esac
